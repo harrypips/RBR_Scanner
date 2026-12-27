@@ -1,84 +1,59 @@
 """
-Forex Bullish RBR +3 Candle Pattern Scanner (1–5 Box Candles)
-Scans major and cross Forex pairs across H1, H2, and H4 timeframes
-over the last 90 days using Yahoo Finance 1H data (resampled cleanly).
+Binance USDT Crypto Bullish RBR +3 Scanner (4H Only • 1 Box Candle • BUY Only)
+Fetches ALL active Spot USDT pairs directly from Binance's public market-data API
+(zero API key needed) and scans 4H candles over the last 90 days.
+
+Uses Binance's official public endpoint (`data-api.binance.vision`) with automatic
+fallback to `api.binance.com` for maximum reliability on Streamlit Cloud.
 
 Strict Bullish (BUY) Rules:
-  1. Pre-Setup Base: Prior downward leg into a swing low + higher-low base
+  1. Timeframe: 4H ONLY (native Binance 4h klines).
+  2. Pre-Setup Base: Prior downward leg into a swing low + higher-low base
      + local resistance ceiling.
-  2. Single Bullish Candle Before Box: C-2 MUST be bearish or doji (NOT bullish).
-     If 2+ consecutive bullish candles precede the box, the pattern is discarded.
-  3. C-1 (1st Bullish Candle): Strong bullish ignition candle closing near its high.
-  4. Box Zone (1 to 5 Pause Candles): 1, 2, 3, 4, or 5 small-body candles formed
-     strictly BEFORE the breakout (at or below local resistance ceiling) and
-     holding above C-1's body midpoint.
-  5. C+1 (Breakout Confirmation Candle): Strong bullish candle immediately after
-     the box, closing cleanly ABOVE both the box high and the local resistance ceiling.
-  6. Symmetry Rule: C-1 and C+1 body sizes must match within max 20% tolerance.
-  7. +3 Confirmation Rule: Evaluated strictly at the 3rd candle after the box ends
-     (C+3) — zero body closes below C-1's low on C+2 or C+3.
+  3. Only 1 Bullish Candle Before Box: C-2 MUST be bearish or doji (NOT bullish).
+     If 2+ consecutive bullish candles precede C0, the pattern is discarded.
+  4. C-1 (Ignition Candle): Strong bullish candle closing near its high.
+  5. Exactly 1 Boxed Candle (C0): Single small-body pause candle formed strictly
+     BEFORE the breakout (at or below the resistance ceiling) and holding above
+     C-1's body midpoint.
+  6. C+1 (Breakout Confirmation): Strong bullish candle closing cleanly ABOVE
+     both C0's high and the resistance ceiling.
+  7. 20% Body Symmetry Rule: C-1 and C+1 body sizes must match within max 20%
+     tolerance (adjustable in sidebar).
+  8. C+3 Confirmation Rule: Evaluated strictly at the 3rd closed candle after C0
+     — zero body closes below C-1's low on C+2 or C+3.
 """
 
 from __future__ import annotations
 
 import datetime as dt
 from dataclasses import dataclass
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
+import requests
 import streamlit as st
-import yfinance as yf
 
 
 # ---------------------------------------------------------------------------
-# Default Forex Universe (Yahoo Finance ticker format)
+# Binance Public Market-Data Endpoints (No API Key Required)
 # ---------------------------------------------------------------------------
-DEFAULT_FOREX_PAIRS: Dict[str, str] = {
-    # Majors
-    "EURUSD": "EURUSD=X",
-    "GBPUSD": "GBPUSD=X",
-    "USDJPY": "USDJPY=X",
-    "USDCHF": "USDCHF=X",
-    "AUDUSD": "AUDUSD=X",
-    "USDCAD": "USDCAD=X",
-    "NZDUSD": "NZDUSD=X",
-    # JPY Crosses (includes CHFJPY from reference charts)
-    "CHFJPY": "CHFJPY=X",
-    "EURJPY": "EURJPY=X",
-    "GBPJPY": "GBPJPY=X",
-    "AUDJPY": "AUDJPY=X",
-    "CADJPY": "CADJPY=X",
-    "NZDJPY": "NZDJPY=X",
-    # EUR / GBP / Other Crosses
-    "EURGBP": "EURGBP=X",
-    "EURCHF": "EURCHF=X",
-    "EURCAD": "EURCAD=X",
-    "EURAUD": "EURAUD=X",
-    "EURNZD": "EURNZD=X",
-    "GBPCHF": "GBPCHF=X",
-    "GBPAUD": "GBPAUD=X",
-    "GBPCAD": "GBPCAD=X",
-    "GBPNZD": "GBPNZD=X",
-    "AUDCHF": "AUDCHF=X",
-    "AUDCAD": "AUDCAD=X",
-    "AUDNZD": "AUDNZD=X",
-    "CADCHF": "CADCHF=X",
-    "NZDCHF": "NZDCHF=X",
-    "NZDCAD": "NZDCAD=X",
+BINANCE_BASE_URLS = [
+    "https://data-api.binance.vision/api/v3",
+    "https://api.binance.com/api/v3",
+]
+
+EXCLUDED_SUFFIXES = ("UPUSDT", "DOWNUSDT", "BULLUSDT", "BEARUSDT")
+STABLE_BASES = {
+    "USDC", "BUSD", "TUSD", "USDP", "DAI", "FDUSD", "EUR", "GBP",
+    "AEUR", "UST", "USTC", "PAX", "SUSD", "XUSD", "USD1", "RLUSD",
 }
 
-# Only H1, H2, and H4 timeframes
-TIMEFRAMES: Dict[str, str] = {
-    "H1": "1h",
-    "H2": "2h",
-    "H4": "4h",
-}
-
-MIN_BOX_CANDLES = 1
-MAX_BOX_CANDLES = 5
-CONFIRM_CANDLES = 3  # Fixed confirmation window: 3 candles after the box ends
+TIMEFRAME_LABEL = "4H"
+BINANCE_INTERVAL = "4h"
+CONFIRM_CANDLES = 3  # Fixed: 3 closed candles after the single boxed candle C0
 
 
 # ---------------------------------------------------------------------------
@@ -87,87 +62,143 @@ CONFIRM_CANDLES = 3  # Fixed confirmation window: 3 candles after the box ends
 @dataclass
 class ScanConfig:
     lookback_days: int = 90
-    pre_window: int = 25                  # Candles inspected before C-1 for base/sweep
-    avg_window: int = 10                  # Window for average candle body/range baseline
-    impulse_mult: float = 1.25            # Min body multiple vs avg for C-1 and C+1
-    max_body_diff_ratio: float = 0.20     # Max 20% body difference between C-1 and C+1
-    max_upper_wick_ratio: float = 0.30    # Max upper wick share of C-1 range
-    box_max_body_ratio: float = 0.55      # Max body of each box candle vs avg(C-1, C+1)
-    min_peak_box_mult: float = 1.2        # Min peak above box high (in box heights)
-    grade_a_dist_mult: float = 2.0        # Max distance above box high at C+3 for Grade A
-    strict_wick_pre_break: bool = False   # If True, entire box wicks must stay <= ceiling
-    require_single_bull_before: bool = True  # Discard if C-2 is also bullish
-    require_higher_low: bool = True       # Require higher-low base before C-1
-    include_extended: bool = True         # Include Grade C (strong follow-through)
-    min_box_candles: int = MIN_BOX_CANDLES
-    max_box_candles: int = MAX_BOX_CANDLES
+    pre_window: int = 25                    # Candles inspected before C-1 for base/sweep
+    avg_window: int = 10                    # Window for average candle body/range baseline
+    impulse_mult: float = 1.25              # Min body multiple vs avg for C-1 and C+1
+    max_body_diff_ratio: float = 0.20       # Max 20% body difference between C-1 and C+1
+    max_upper_wick_ratio: float = 0.30      # Max upper wick share of C-1 range
+    c0_max_body_ratio: float = 0.55         # Max C0 body vs avg(C-1, C+1)
+    min_peak_box_mult: float = 1.2          # Min peak above C0 high (in box heights)
+    grade_a_dist_mult: float = 2.0          # Max distance above C0 high at C+3 for Grade A
+    strict_wick_pre_break: bool = False     # If True, C0 high wick must also stay <= ceiling
+    require_single_bull_before: bool = True # Discard if C-2 is also bullish
+    require_higher_low: bool = True         # Require higher-low base before C-1
+    include_extended: bool = True           # Include Grade C (strong follow-through)
 
 
 # ---------------------------------------------------------------------------
-# Data Loading & Resampling
+# Binance API Helpers
 # ---------------------------------------------------------------------------
-@st.cache_data(ttl=1800, show_spinner=False)
-def fetch_hourly_data(ticker: str, days: int) -> pd.DataFrame:
-    """Download 1-hour OHLC data from Yahoo Finance with buffer for lookback."""
-    fetch_days = min(int(days) + 35, 720)
-    try:
-        df = yf.download(
-            tickers=ticker,
-            period=f"{fetch_days}d",
-            interval="1h",
-            auto_adjust=False,
-            progress=False,
-            threads=False,
+def _binance_get(path: str, params: Optional[dict] = None, timeout: int = 12) -> Optional[object]:
+    for base in BINANCE_BASE_URLS:
+        try:
+            resp = requests.get(f"{base}{path}", params=params, timeout=timeout)
+            if resp.status_code == 200:
+                return resp.json()
+        except Exception:
+            continue
+    return None
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def get_all_binance_usdt_pairs(
+    exclude_stables: bool = True,
+    exclude_leveraged: bool = True,
+) -> pd.DataFrame:
+    """
+    Fetch all active Spot USDT trading pairs on Binance sorted by 24h USDT quote volume.
+    Returns DataFrame with columns: ['symbol', 'base', 'quote_volume_usdt'].
+    """
+    info = _binance_get("/exchangeInfo", timeout=15)
+    if not isinstance(info, dict) or "symbols" not in info:
+        return pd.DataFrame(columns=["symbol", "base", "quote_volume_usdt"])
+
+    tickers = _binance_get("/ticker/24hr", timeout=15)
+    vol_map: Dict[str, float] = {}
+    if isinstance(tickers, list):
+        for t in tickers:
+            sym = t.get("symbol", "")
+            try:
+                vol_map[sym] = float(t.get("quoteVolume", 0.0))
+            except Exception:
+                vol_map[sym] = 0.0
+
+    rows = []
+    for s in info.get("symbols", []):
+        if s.get("status") != "TRADING":
+            continue
+        if s.get("quoteAsset") != "USDT":
+            continue
+        if not s.get("isSpotTradingAllowed", True):
+            continue
+
+        symbol = s.get("symbol", "")
+        base = s.get("baseAsset", "")
+
+        if exclude_leveraged and symbol.endswith(EXCLUDED_SUFFIXES):
+            continue
+        if exclude_stables and base in STABLE_BASES:
+            continue
+
+        rows.append(
+            {
+                "symbol": symbol,
+                "base": base,
+                "quote_volume_usdt": vol_map.get(symbol, 0.0),
+            }
         )
-    except Exception:
+
+    df_pairs = pd.DataFrame(rows)
+    if not df_pairs.empty:
+        df_pairs = df_pairs.sort_values("quote_volume_usdt", ascending=False).reset_index(drop=True)
+    return df_pairs
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def fetch_binance_4h_klines(symbol: str, lookback_days: int) -> pd.DataFrame:
+    """
+    Fetch native 4H klines from Binance for the given symbol.
+    Adds a ~35-day buffer so pre-setup lookback works for the earliest 90-day bars.
+    """
+    needed_bars = int(((lookback_days + 35) * 24) / 4)
+    limit = min(max(needed_bars, 150), 1000)
+
+    data = _binance_get(
+        "/klines",
+        params={"symbol": symbol, "interval": BINANCE_INTERVAL, "limit": limit},
+        timeout=10,
+    )
+    if not isinstance(data, list) or len(data) < 60:
         return pd.DataFrame()
 
-    if df is None or df.empty:
-        return pd.DataFrame()
+    records = [
+        (
+            int(row[0]),
+            float(row[1]),
+            float(row[2]),
+            float(row[3]),
+            float(row[4]),
+            float(row[5]),
+            int(row[6]),
+        )
+        for row in data
+    ]
+    df = pd.DataFrame(
+        records,
+        columns=["open_time", "Open", "High", "Low", "Close", "Volume", "close_time"],
+    )
 
-    if isinstance(df.columns, pd.MultiIndex):
-        df.columns = df.columns.get_level_values(0)
+    # Drop the currently forming (unclosed) live 4H candle
+    now_ms = int(dt.datetime.utcnow().timestamp() * 1000)
+    df = df[df["close_time"] < now_ms].copy()
+    if df.empty:
+        return df
 
-    required_cols = ["Open", "High", "Low", "Close"]
-    if not all(col in df.columns for col in required_cols):
-        return pd.DataFrame()
-
-    df = df[required_cols].copy()
-    df.dropna(how="any", inplace=True)
-
-    if isinstance(df.index, pd.DatetimeIndex):
-        if df.index.tz is not None:
-            df.index = df.index.tz_convert("UTC").tz_localize(None)
-    else:
-        df.index = pd.to_datetime(df.index, utc=True).tz_localize(None)
-
-    df = df[~df.index.duplicated(keep="last")].sort_index()
+    df.index = pd.to_datetime(df["open_time"], unit="ms", utc=True).dt.tz_localize(None)
+    df = df[["Open", "High", "Low", "Close", "Volume"]].sort_index()
     df = df[(df["High"] >= df["Low"]) & (df["Close"] > 0)]
     return df
 
 
-def resample_ohlc(df_1h: pd.DataFrame, tf_rule: str) -> pd.DataFrame:
-    """Resample 1H OHLC dataframe into H1, H2, or H4 candles."""
-    if df_1h.empty or tf_rule == "1h":
-        return df_1h.copy()
-
-    return (
-        df_1h.resample(tf_rule, origin="start_day", label="left", closed="left")
-        .agg({"Open": "first", "High": "max", "Low": "min", "Close": "last"})
-        .dropna(how="any")
-    )
-
-
 # ---------------------------------------------------------------------------
-# Pattern Detection Engine (1–5 Box Candles • Single Bull Before • 20% Sym)
+# Pattern Detection Engine (BUY Only • 1 Box Candle • 4H • C+3 • 20% Sym)
 # ---------------------------------------------------------------------------
 def detect_patterns(
     df: pd.DataFrame,
-    pair: str,
-    timeframe: str,
+    symbol: str,
     cfg: ScanConfig,
 ) -> Tuple[List[dict], pd.DataFrame]:
-    min_needed = cfg.pre_window + cfg.avg_window + cfg.max_box_candles + CONFIRM_CANDLES + 3
+    min_needed = cfg.pre_window + cfg.avg_window + CONFIRM_CANDLES + 4
     if df is None or len(df) < min_needed:
         return [], df
 
@@ -178,43 +209,70 @@ def detect_patterns(
     times = df.index.to_pydatetime()
 
     bodies = np.abs(closes - opens)
-    ranges = np.maximum(highs - lows, 1e-10)
+    ranges = np.maximum(highs - lows, 1e-12)
     bullish = closes > opens
 
     cutoff_dt = dt.datetime.utcnow() - dt.timedelta(days=cfg.lookback_days)
     signals: List[dict] = []
 
     start_idx = max(cfg.pre_window, cfg.avg_window + 2)
-    end_idx = len(df) - (cfg.min_box_candles + CONFIRM_CANDLES + 1)
+    end_idx = len(df) - CONFIRM_CANDLES - 1  # Need C+1, C+2, C+3 closed after C0
 
-    for i_prev in range(start_idx, end_idx):
-        # 1. C-1 MUST be bullish
-        if not bullish[i_prev]:
+    for i in range(start_idx, end_idx + 1):
+        c0_time = times[i]
+        if c0_time < cutoff_dt:
             continue
 
-        # 2. ONLY ONE bullish candle immediately before the box (discard if C-2 is bullish)
-        if cfg.require_single_bull_before and bullish[i_prev - 1]:
+        i_prev = i - 1                  # C-1: single bullish candle before box
+        i_next = i + 1                  # C+1: bullish breakout candle after box
+        i_confirm = i + CONFIRM_CANDLES # C+3: 3rd candle after box
+
+        # Both C-1 and C+1 must be bullish
+        if not (bullish[i_prev] and bullish[i_next]):
             continue
 
-        # Check lookback date cutoff on the first box candle
-        i_box_start = i_prev + 1
-        if times[i_box_start] < cutoff_dt:
+        # ONLY ONE bullish candle immediately before C0 (discard if C-2 is bullish)
+        if cfg.require_single_bull_before and bullish[i - 2]:
             continue
 
-        # Baseline body/range averages before C-1
+        # Baseline candle averages before C-1
         base_start = max(0, i_prev - cfg.avg_window)
         avg_body = float(np.mean(bodies[base_start:i_prev]))
         avg_range = float(np.mean(ranges[base_start:i_prev]))
         if avg_body <= 0 or avg_range <= 0:
             continue
 
-        # C-1 must be a strong bullish ignition candle closing near its high
+        # C-1: Strong bullish ignition candle closing near its high
         if bodies[i_prev] < cfg.impulse_mult * avg_body:
             continue
         if ((highs[i_prev] - closes[i_prev]) / ranges[i_prev]) > cfg.max_upper_wick_ratio:
             continue
 
-        # Pre-setup base checks (shared across all candidate box lengths k=1..5)
+        # C+1: Strong bullish breakout confirmation candle
+        box_low = float(lows[i])
+        box_high = float(highs[i])
+        box_height = max(box_high - box_low, avg_range * 0.25)
+
+        if bodies[i_next] < cfg.impulse_mult * avg_body:
+            continue
+        if closes[i_next] <= box_high:
+            continue
+
+        # 20% body symmetry rule between C-1 and C+1
+        max_imp_body = max(bodies[i_prev], bodies[i_next])
+        body_diff_ratio = abs(bodies[i_prev] - bodies[i_next]) / max(max_imp_body, 1e-12)
+        if body_diff_ratio > cfg.max_body_diff_ratio:
+            continue
+
+        # C0 (SINGLE boxed candle): small body & holds above C-1 body midpoint
+        avg_imp_body = 0.5 * (bodies[i_prev] + bodies[i_next])
+        c_prev_mid = opens[i_prev] + 0.5 * (closes[i_prev] - opens[i_prev])
+        if bodies[i] > cfg.c0_max_body_ratio * avg_imp_body:
+            continue
+        if box_low < c_prev_mid:
+            continue
+
+        # Pre-setup base checks (prior sweep low, higher-low base, resistance ceiling)
         pre_slice_start = max(0, i_prev - cfg.pre_window)
         pre_lows = lows[pre_slice_start:i_prev]
         pre_highs = highs[pre_slice_start:i_prev]
@@ -237,121 +295,78 @@ def detect_patterns(
             if recent_low <= sweep_low:
                 continue
 
-        c_prev_mid = opens[i_prev] + 0.5 * (closes[i_prev] - opens[i_prev])
+        # STRICT PRE-BREAKOUT CONDITION:
+        # C0 (single boxed candle) MUST form BEFORE breakout (at/below ceiling),
+        # and C+1 MUST confirm breakout (closes cleanly ABOVE ceiling).
+        if cfg.strict_wick_pre_break:
+            c0_before_breakout = box_high <= local_ceiling
+        else:
+            c0_before_breakout = max(opens[i], closes[i]) <= local_ceiling
+
+        if not (c0_before_breakout and closes[i_next] > local_ceiling):
+            continue
+
+        # C+3 CONFIRMATION RULE (check C+2 and C+3 hold above C-1 low)
         floor_inval = float(lows[i_prev])
+        after_low_bodies = np.minimum(
+            opens[i_next + 1 : i_confirm + 1], closes[i_next + 1 : i_confirm + 1]
+        )
+        after_closes = closes[i_next + 1 : i_confirm + 1]
 
-        # Try box sizes k = 1, 2, 3, 4, 5 candles
-        for k in range(cfg.min_box_candles, cfg.max_box_candles + 1):
-            i_box_end = i_box_start + k - 1
-            i_next = i_box_end + 1            # C+1 breakout candle right after box
-            i_confirm = i_box_end + CONFIRM_CANDLES  # C+3 (3rd candle after box ends)
+        if float(np.min(after_closes)) < floor_inval or float(np.min(after_low_bodies)) < floor_inval:
+            continue
 
-            if i_confirm >= len(df):
-                break
+        # Expansion peak across C+1..C+3
+        peak_window = highs[i_next : i_confirm + 1]
+        peak_rel = int(np.argmax(peak_window))
+        peak_high = float(peak_window[peak_rel])
+        peak_idx = i_next + peak_rel
+        peak_mult = (peak_high - box_high) / box_height
+        if peak_mult < cfg.min_peak_box_mult:
+            continue
 
-            # C+1 must be a strong bullish candle confirming breakout
-            if not bullish[i_next]:
-                continue
-            if bodies[i_next] < cfg.impulse_mult * avg_body:
-                continue
+        c3_close = float(closes[i_confirm])
+        c3_time = times[i_confirm]
+        dist_mult = (c3_close - box_high) / box_height
 
-            # 20% body symmetry rule between C-1 and C+1
-            max_imp_body = max(bodies[i_prev], bodies[i_next])
-            body_diff_ratio = abs(bodies[i_prev] - bodies[i_next]) / max(max_imp_body, 1e-10)
-            if body_diff_ratio > cfg.max_body_diff_ratio:
-                continue
+        if c3_close >= box_low and dist_mult <= cfg.grade_a_dist_mult:
+            grade = "A - Prime Watchlist"
+        elif c3_close >= floor_inval and dist_mult <= 3.5:
+            grade = "B - Valid Holding"
+        elif cfg.include_extended:
+            grade = "C - Extended / Watch"
+        else:
+            continue
 
-            # Validate ALL k candles inside the box zone
-            box_slice = slice(i_box_start, i_box_end + 1)
-            box_opens = opens[box_slice]
-            box_highs = highs[box_slice]
-            box_lows = lows[box_slice]
-            box_closes = closes[box_slice]
-            box_bodies = bodies[box_slice]
+        def _fmt(val: float) -> float:
+            if val >= 100:
+                return round(val, 2)
+            if val >= 1:
+                return round(val, 4)
+            return round(val, 6)
 
-            avg_imp_body = 0.5 * (bodies[i_prev] + bodies[i_next])
-
-            # Each box candle must be small-bodied and hold above C-1's body midpoint
-            if float(np.max(box_bodies)) > cfg.box_max_body_ratio * avg_imp_body:
-                continue
-            if float(np.min(box_lows)) < c_prev_mid:
-                continue
-
-            box_low = float(np.min(box_lows))
-            box_high = float(np.max(box_highs))
-            box_height = max(box_high - box_low, avg_range * 0.25)
-
-            # STRICT PRE-BREAKOUT CONDITION:
-            # EVERY boxed candle must form BEFORE breakout (at/below resistance ceiling)
-            if cfg.strict_wick_pre_break:
-                box_before_breakout = float(np.max(box_highs)) <= local_ceiling
-            else:
-                box_before_breakout = float(np.max(np.maximum(box_opens, box_closes))) <= local_ceiling
-
-            if not box_before_breakout:
-                continue
-
-            # C+1 must close cleanly ABOVE both the box high AND resistance ceiling
-            if closes[i_next] <= box_high or closes[i_next] <= local_ceiling:
-                continue
-
-            # +3 CONFIRMATION RULE (check candles C+2 and C+3 after box ends)
-            after_low_bodies = np.minimum(
-                opens[i_next + 1 : i_confirm + 1], closes[i_next + 1 : i_confirm + 1]
-            )
-            after_closes = closes[i_next + 1 : i_confirm + 1]
-
-            if float(np.min(after_closes)) < floor_inval or float(np.min(after_low_bodies)) < floor_inval:
-                continue
-
-            # Peak across C+1..C+3 after box ends
-            peak_window = highs[i_next : i_confirm + 1]
-            peak_rel = int(np.argmax(peak_window))
-            peak_high = float(peak_window[peak_rel])
-            peak_idx = i_next + peak_rel
-            peak_mult = (peak_high - box_high) / box_height
-            if peak_mult < cfg.min_peak_box_mult:
-                continue
-
-            c3_close = float(closes[i_confirm])
-            c3_time = times[i_confirm]
-            dist_mult = (c3_close - box_high) / box_height
-
-            if c3_close >= box_low and dist_mult <= cfg.grade_a_dist_mult:
-                grade = "A - Prime Watchlist"
-            elif c3_close >= floor_inval and dist_mult <= 3.5:
-                grade = "B - Valid Holding"
-            elif cfg.include_extended:
-                grade = "C - Extended / Watch"
-            else:
-                continue
-
-            signals.append(
-                {
-                    "Pair": pair,
-                    "Timeframe": timeframe,
-                    "Box Candles": k,
-                    "Grade": grade,
-                    "Box Start (UTC)": pd.Timestamp(times[i_box_start]).strftime("%Y-%m-%d %H:%M"),
-                    "C+3 Time (UTC)": pd.Timestamp(c3_time).strftime("%Y-%m-%d %H:%M"),
-                    "Body Diff %": round(body_diff_ratio * 100.0, 1),
-                    "Box Low": round(box_low, 5),
-                    "Box High": round(box_high, 5),
-                    "Ceiling": round(local_ceiling, 5),
-                    "C-1 Floor": round(floor_inval, 5),
-                    "Peak High": round(peak_high, 5),
-                    "C+3 Close": round(c3_close, 5),
-                    "Peak (x Box)": round(peak_mult, 2),
-                    "Dist to Box (x)": round(dist_mult, 2),
-                    "_idx_c_prev": i_prev,
-                    "_idx_box_start": i_box_start,
-                    "_idx_box_end": i_box_end,
-                    "_idx_peak": peak_idx,
-                    "_idx_c3": i_confirm,
-                }
-            )
-            # Found the valid box length for this C-1 candle; move to next C-1
-            break
+        signals.append(
+            {
+                "Pair": symbol,
+                "Timeframe": TIMEFRAME_LABEL,
+                "Grade": grade,
+                "C0 Time (UTC)": pd.Timestamp(c0_time).strftime("%Y-%m-%d %H:%M"),
+                "C+3 Time (UTC)": pd.Timestamp(c3_time).strftime("%Y-%m-%d %H:%M"),
+                "Body Diff %": round(body_diff_ratio * 100.0, 1),
+                "Box Low": _fmt(box_low),
+                "Box High": _fmt(box_high),
+                "Ceiling": _fmt(local_ceiling),
+                "C-1 Floor": _fmt(floor_inval),
+                "Peak High": _fmt(peak_high),
+                "C+3 Close": _fmt(c3_close),
+                "Peak (x Box)": round(peak_mult, 2),
+                "Dist to Box (x)": round(dist_mult, 2),
+                "_idx_c_prev": i_prev,
+                "_idx_c0": i,
+                "_idx_peak": peak_idx,
+                "_idx_c3": i_confirm,
+            }
+        )
 
     return signals, df
 
@@ -361,10 +376,8 @@ def detect_patterns(
 # ---------------------------------------------------------------------------
 def build_signal_chart(df: pd.DataFrame, sig: dict) -> go.Figure:
     i_prev = sig["_idx_c_prev"]
-    i_bs = sig["_idx_box_start"]
-    i_be = sig["_idx_box_end"]
+    i0 = sig["_idx_c0"]
     i3 = sig["_idx_c3"]
-    k = sig["Box Candles"]
 
     plot_start = max(0, i_prev - 25)
     plot_end = min(len(df), i3 + 16)
@@ -385,15 +398,14 @@ def build_signal_chart(df: pd.DataFrame, sig: dict) -> go.Figure:
         ]
     )
 
-    x_bs = df.index[i_bs]
-    x_be = df.index[i_be]
+    x_c0 = df.index[i0]
     x_c3 = df.index[i3]
     x_end = df.index[min(len(df) - 1, i3 + 5)]
 
-    # Shaded Box Zone spanning all k box candles and extending past C+3
+    # Shaded Single Boxed Candle Zone (C0)
     fig.add_shape(
         type="rect",
-        x0=x_bs,
+        x0=x_c0,
         x1=x_end,
         y0=sig["Box Low"],
         y1=sig["Box High"],
@@ -416,20 +428,19 @@ def build_signal_chart(df: pd.DataFrame, sig: dict) -> go.Figure:
     fig.add_shape(
         type="line",
         x0=df.index[max(0, i_prev - 12)],
-        x1=df.index[min(len(df) - 1, i_be + 3)],
+        x1=df.index[min(len(df) - 1, i0 + 3)],
         y0=sig["Ceiling"],
         y1=sig["Ceiling"],
         line=dict(color="#1E88E5", width=1.4, dash="dot"),
     )
 
-    # Vertical marker at C+3
+    # Vertical marker at exact C+3 confirmation candle
     fig.add_vline(x=x_c3, line_width=1.4, line_dash="dashdot", line_color="#FF8F00")
 
-    box_label = f"Box ({k} candle)" if k == 1 else f"Box ({k} candles)"
     fig.add_annotation(
-        x=x_be,
+        x=x_c0,
         y=sig["Box High"],
-        text=box_label,
+        text="C0 (1 Box Candle)",
         showarrow=True,
         arrowhead=2,
         yshift=16,
@@ -459,11 +470,11 @@ def build_signal_chart(df: pd.DataFrame, sig: dict) -> go.Figure:
 
     fig.update_layout(
         title=(
-            f"🟢 BUY | {sig['Pair']} • {sig['Timeframe']} | {box_label} | "
-            f"Body Diff: {sig['Body Diff %']}% | {sig['Grade']}"
+            f"🟢 BUY | {sig['Pair']} • 4H | Body Diff: {sig['Body Diff %']}% | "
+            f"{sig['Grade']} | C0: {sig['C0 Time (UTC)']}"
         ),
         xaxis_title="Time (UTC)",
-        yaxis_title="Price",
+        yaxis_title="Price (USDT)",
         xaxis_rangeslider_visible=False,
         height=540,
         margin=dict(l=40, r=30, t=55, b=40),
@@ -477,49 +488,59 @@ def build_signal_chart(df: pd.DataFrame, sig: dict) -> go.Figure:
 # ---------------------------------------------------------------------------
 def main() -> None:
     st.set_page_config(
-        page_title="Forex Bullish RBR +3 Pattern Scanner",
-        page_icon="📊",
+        page_title="Binance USDT 4H BUY Scanner",
+        page_icon="🪙",
         layout="wide",
     )
 
-    st.title("📊 Forex Bullish RBR +3 Pattern Scanner (1–5 Box Candles)")
+    st.title("🪙 Binance USDT 4H Bullish RBR +3 Scanner")
     st.caption(
-        "Scans **H1, H2, and H4** for the **BUY** setup: **C-2** (bearish/doji) → "
-        "**C-1** (ONLY bullish candle) → **Box (1–5 candles before breakout)** → "
-        "**C+1** (breakout confirmation, **≤20%** body diff vs C-1) → confirmed at **C+3**."
+        "Scans **all active Binance Spot USDT pairs** on the **4H** timeframe only: "
+        "**C-2** (bearish/doji) → **C-1** (1 bullish candle) → **C0** (**exactly 1 boxed candle before breakout**) → "
+        "**C+1** (breakout confirmation, **≤20%** body diff vs C-1) → **BUY confirmed at C+3**."
     )
 
     with st.sidebar:
-        st.header("Scanner Settings")
+        st.header("Binance Scanner Settings")
 
-        selected_pairs = st.multiselect(
-            "Forex Pairs",
-            options=list(DEFAULT_FOREX_PAIRS.keys()),
-            default=["CHFJPY", "EURUSD", "GBPUSD", "USDJPY", "EURJPY", "GBPJPY", "AUDUSD", "USDCAD"],
+        exclude_stables = st.checkbox("Exclude Stablecoin Pairs (USDC, FDUSD, etc.)", value=True)
+        exclude_leveraged = st.checkbox("Exclude Leveraged Tokens (UP/DOWN/BULL/BEAR)", value=True)
+
+        df_universe = get_all_binance_usdt_pairs(
+            exclude_stables=exclude_stables,
+            exclude_leveraged=exclude_leveraged,
+        )
+        total_available = len(df_universe)
+        if total_available > 0:
+            st.success(f"Loaded **{total_available}** active Binance USDT pairs (sorted by 24h volume).")
+        else:
+            st.error("Could not load Binance USDT pair list. Please try again.")
+
+        scan_mode = st.radio(
+            "Pairs to Scan",
+            options=["ALL USDT Pairs", "Top N by 24h Volume", "Custom Selection"],
+            index=1,
         )
 
-        custom_pairs_raw = st.text_input(
-            "Extra Yahoo Tickers (comma-separated, optional)",
-            placeholder="e.g. BTC-USD, ETH-USD, GC=F",
-        )
+        selected_symbols: List[str] = []
+        if total_available > 0:
+            if scan_mode == "ALL USDT Pairs":
+                selected_symbols = df_universe["symbol"].tolist()
+                st.caption(f"Will scan all {len(selected_symbols)} pairs (~1–3 min first run, then cached).")
+            elif scan_mode == "Top N by 24h Volume":
+                top_n = st.slider("Top N Pairs by Volume", 20, total_available, min(150, total_available), step=10)
+                selected_symbols = df_universe["symbol"].head(top_n).tolist()
+            else:
+                default_custom = [s for s in ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT"] if s in set(df_universe["symbol"])]
+                selected_symbols = st.multiselect(
+                    "Choose USDT Pairs",
+                    options=df_universe["symbol"].tolist(),
+                    default=default_custom,
+                )
 
-        selected_tfs = st.multiselect(
-            "Timeframes (H1, H2, H4)",
-            options=list(TIMEFRAMES.keys()),
-            default=list(TIMEFRAMES.keys()),
-        )
-
-        lookback_days = st.slider("Lookback Window (Days)", min_value=14, max_value=180, value=90, step=1)
+        lookback_days = st.slider("Lookback Window (Days)", min_value=14, max_value=120, value=90, step=1)
 
         with st.expander("Strict Pattern Rules", expanded=False):
-            box_range = st.slider(
-                "Allowed Box Candle Count",
-                min_value=1,
-                max_value=5,
-                value=(1, 5),
-                step=1,
-                help="Allows 1, 2, 3, 4, or 5 small-body pause candles inside the box before breakout.",
-            )
             max_body_diff_pct = st.slider(
                 "C-1 vs C+1 Max Body Difference (%)",
                 min_value=5,
@@ -532,33 +553,19 @@ def main() -> None:
                 value=True,
             )
             strict_wick_pre_break = st.checkbox(
-                "Strict Wick Pre-Breakout (entire box wicks below ceiling)",
+                "Strict Wick Pre-Breakout (C0 high wick <= ceiling)",
                 value=False,
             )
-            pre_window = st.slider("Pre-Setup Lookback (candles)", 12, 50, 25)
+            pre_window = st.slider("Pre-Setup Lookback (4H candles)", 12, 50, 25)
             impulse_mult = st.slider("C-1 & C+1 Min Body (× avg)", 1.0, 2.5, 1.25, 0.05)
             max_upper_wick = st.slider("C-1 Max Upper Wick (% range)", 0.10, 0.50, 0.30, 0.05)
-            box_max_body = st.slider("Box Candle Max Body (× avg impulse body)", 0.20, 0.80, 0.55, 0.05)
-            min_peak_box = st.slider("Min Peak Above Box (× box height)", 0.8, 4.0, 1.2, 0.1)
+            c0_max_body = st.slider("C0 Max Body (× avg impulse body)", 0.20, 0.80, 0.55, 0.05)
+            min_peak_box = st.slider("Min Peak Above C0 (× box height)", 0.8, 4.0, 1.2, 0.1)
             grade_a_dist = st.slider("Grade A Max Dist at C+3 (× box)", 0.5, 4.0, 2.0, 0.1)
             require_hl = st.checkbox("Require Higher-Low Base Before C-1", value=True)
             include_c = st.checkbox("Show Grade C (Extended)", value=True)
 
-        select_all_btn = st.checkbox("Scan All 28 Forex Pairs", value=False)
-        run_scan = st.button("🚀 Run Scan", type="primary", use_container_width=True)
-
-    pairs_to_scan: Dict[str, str] = {}
-    if select_all_btn:
-        pairs_to_scan.update(DEFAULT_FOREX_PAIRS)
-    else:
-        for p in selected_pairs:
-            pairs_to_scan[p] = DEFAULT_FOREX_PAIRS[p]
-
-    if custom_pairs_raw.strip():
-        for raw in custom_pairs_raw.split(","):
-            t = raw.strip().upper()
-            if t:
-                pairs_to_scan[t.replace("=X", "")] = t
+        run_scan = st.button("🚀 Run 4H BUY Scan", type="primary", use_container_width=True)
 
     cfg = ScanConfig(
         lookback_days=lookback_days,
@@ -566,73 +573,66 @@ def main() -> None:
         impulse_mult=impulse_mult,
         max_body_diff_ratio=max_body_diff_pct / 100.0,
         max_upper_wick_ratio=max_upper_wick,
-        box_max_body_ratio=box_max_body,
+        c0_max_body_ratio=c0_max_body,
         min_peak_box_mult=min_peak_box,
         grade_a_dist_mult=grade_a_dist,
         strict_wick_pre_break=strict_wick_pre_break,
         require_single_bull_before=require_single_bull,
         require_higher_low=require_hl,
         include_extended=include_c,
-        min_box_candles=box_range[0],
-        max_box_candles=box_range[1],
     )
 
     if run_scan:
-        if not pairs_to_scan:
-            st.warning("Please select at least one Forex pair.")
-            return
-        if not selected_tfs:
-            st.warning("Please select at least one timeframe (H1, H2, or H4).")
+        if not selected_symbols:
+            st.warning("No USDT pairs selected.")
             return
 
         all_signals: List[dict] = []
-        cached_dfs: Dict[Tuple[str, str], pd.DataFrame] = {}
-        missing_pairs: List[str] = []
+        cached_dfs: Dict[str, pd.DataFrame] = {}
+        failed_symbols: List[str] = []
 
-        progress_bar = st.progress(0, text="Downloading 1H Forex data & scanning H1/H2/H4...")
-        total_pairs = len(pairs_to_scan)
+        progress_bar = st.progress(0, text="Fetching Binance 4H candles & scanning...")
+        total = len(selected_symbols)
 
-        for idx, (pair_name, ticker) in enumerate(pairs_to_scan.items(), start=1):
+        for idx, sym in enumerate(selected_symbols, start=1):
             progress_bar.progress(
-                idx / total_pairs,
-                text=f"Scanning {pair_name} ({idx}/{total_pairs})...",
+                idx / total,
+                text=f"Scanning {sym} ({idx}/{total}) • Found {len(all_signals)} BUY signals...",
             )
-            df_1h = fetch_hourly_data(ticker, days=lookback_days)
-            if df_1h.empty:
-                missing_pairs.append(pair_name)
+            df_4h = fetch_binance_4h_klines(sym, lookback_days=lookback_days)
+            if df_4h.empty:
+                failed_symbols.append(sym)
                 continue
 
-            for tf_label in selected_tfs:
-                df_tf = resample_ohlc(df_1h, TIMEFRAMES[tf_label])
-                sigs, used_df = detect_patterns(df_tf, pair_name, tf_label, cfg)
-                if sigs:
-                    all_signals.extend(sigs)
-                    cached_dfs[(pair_name, tf_label)] = used_df
+            sigs, used_df = detect_patterns(df_4h, sym, cfg)
+            if sigs:
+                all_signals.extend(sigs)
+                cached_dfs[sym] = used_df
 
         progress_bar.empty()
 
-        st.session_state["scan_results"] = all_signals
-        st.session_state["scan_dfs"] = cached_dfs
-        st.session_state["scan_pairs_count"] = total_pairs
-        st.session_state["scan_missing"] = missing_pairs
+        st.session_state["binance_results"] = all_signals
+        st.session_state["binance_dfs"] = cached_dfs
+        st.session_state["binance_scanned_count"] = total
+        st.session_state["binance_failed_count"] = len(failed_symbols)
 
-    if "scan_results" not in st.session_state:
+    if "binance_results" not in st.session_state:
         st.info(
-            "Select your Forex pairs and timeframes (**H1, H2, H4**) in the sidebar, "
-            "then click **Run Scan**."
+            "Choose **ALL USDT Pairs** or **Top N by 24h Volume** in the sidebar, "
+            "then click **Run 4H BUY Scan**."
         )
         return
 
-    signals: List[dict] = st.session_state["scan_results"]
-    cached_dfs: Dict[Tuple[str, str], pd.DataFrame] = st.session_state["scan_dfs"]
-    missing_pairs: List[str] = st.session_state.get("scan_missing", [])
+    signals: List[dict] = st.session_state["binance_results"]
+    cached_dfs: Dict[str, pd.DataFrame] = st.session_state["binance_dfs"]
+    failed_count: int = st.session_state.get("binance_failed_count", 0)
 
-    if missing_pairs:
-        st.warning(f"No data returned by Yahoo Finance for: {', '.join(missing_pairs)}")
+    if failed_count > 0:
+        st.caption(f"Note: {failed_count} newly listed or inactive pairs had fewer than 60 closed 4H candles and were skipped.")
 
     if not signals:
         st.warning(
-            "No patterns matched your current strict criteria in this window. "
+            "No Binance USDT pairs matched your strict 4H criteria in this window. "
             "Try loosening **C-1 vs C+1 Max Body Difference %** or **Min Body (× avg)**."
         )
         return
@@ -640,9 +640,8 @@ def main() -> None:
     display_cols = [
         "Pair",
         "Timeframe",
-        "Box Candles",
         "Grade",
-        "Box Start (UTC)",
+        "C0 Time (UTC)",
         "C+3 Time (UTC)",
         "Body Diff %",
         "Box Low",
@@ -656,62 +655,43 @@ def main() -> None:
     ]
     df_all = (
         pd.DataFrame(signals)[display_cols]
-        .sort_values(by=["C+3 Time (UTC)", "Pair", "Timeframe"], ascending=[False, True, True])
+        .sort_values(by=["C+3 Time (UTC)", "Pair"], ascending=[False, True])
         .reset_index(drop=True)
     )
 
-    # KPI Summary
     c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Pairs Scanned", st.session_state.get("scan_pairs_count", 0))
-    c2.metric("Total BUY Signals", len(df_all))
+    c1.metric("USDT Pairs Scanned", st.session_state.get("binance_scanned_count", 0))
+    c2.metric("Total 4H BUY Signals", len(df_all))
     c3.metric("Grade A (Prime)", int((df_all["Grade"] == "A - Prime Watchlist").sum()))
     c4.metric("Unique Pairs Found", int(df_all["Pair"].nunique()))
 
-    # Filters
-    f1, f2, f3 = st.columns(3)
-    grade_filter = f1.multiselect(
+    grade_filter = st.multiselect(
         "Filter by Grade",
         options=sorted(df_all["Grade"].unique().tolist()),
         default=sorted(df_all["Grade"].unique().tolist()),
     )
-    tf_filter = f2.multiselect(
-        "Filter by Timeframe",
-        options=sorted(df_all["Timeframe"].unique().tolist()),
-        default=sorted(df_all["Timeframe"].unique().tolist()),
-    )
-    box_filter = f3.multiselect(
-        "Filter by Box Candles",
-        options=sorted(df_all["Box Candles"].unique().tolist()),
-        default=sorted(df_all["Box Candles"].unique().tolist()),
-    )
+    filtered_df = df_all[df_all["Grade"].isin(grade_filter)].reset_index(drop=True)
 
-    filtered_df = df_all[
-        df_all["Grade"].isin(grade_filter)
-        & df_all["Timeframe"].isin(tf_filter)
-        & df_all["Box Candles"].isin(box_filter)
-    ].reset_index(drop=True)
-
-    st.subheader(f"🟢 BUY Shortlist ({len(filtered_df)})")
+    st.subheader(f"🟢 Binance USDT 4H BUY Shortlist ({len(filtered_df)})")
     st.dataframe(filtered_df, use_container_width=True, hide_index=True)
 
     st.download_button(
         "⬇️ Download BUY Shortlist (CSV)",
         data=filtered_df.to_csv(index=False).encode("utf-8"),
-        file_name=f"forex_buy_rbr_1to5box_c3_{dt.datetime.utcnow().strftime('%Y%m%d')}.csv",
+        file_name=f"binance_usdt_4h_buy_{dt.datetime.utcnow().strftime('%Y%m%d')}.csv",
         mime="text/csv",
     )
 
-    # Interactive Chart Verification
     st.subheader("Interactive Chart Verification")
     sig_lookup = {
-        f"🟢 {s['Pair']} | {s['Timeframe']} | Box={s['Box Candles']} | Diff {s['Body Diff %']}% | {s['Box Start (UTC)']} | {s['Grade']}": s
+        f"🟢 {s['Pair']} | 4H | Diff {s['Body Diff %']}% | C0: {s['C0 Time (UTC)']} | {s['Grade']}": s
         for s in signals
-        if s["Grade"] in grade_filter and s["Timeframe"] in tf_filter and s["Box Candles"] in box_filter
+        if s["Grade"] in grade_filter
     }
     if sig_lookup:
         selected_label = st.selectbox("Select a signal to inspect:", options=list(sig_lookup.keys()))
         chosen_sig = sig_lookup[selected_label]
-        chosen_df = cached_dfs.get((chosen_sig["Pair"], chosen_sig["Timeframe"]))
+        chosen_df = cached_dfs.get(chosen_sig["Pair"])
         if chosen_df is not None and not chosen_df.empty:
             st.plotly_chart(build_signal_chart(chosen_df, chosen_sig), use_container_width=True)
         else:
