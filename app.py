@@ -1,22 +1,22 @@
 """
-Forex Bullish RBR +3 Candle Pattern Scanner (Streamlit App)
+Forex Bullish RBR +3 Candle Pattern Scanner (1–5 Box Candles)
 Scans major and cross Forex pairs across H1, H2, and H4 timeframes
 over the last 90 days using Yahoo Finance 1H data (resampled cleanly).
 
 Strict Bullish (BUY) Rules:
   1. Pre-Setup Base: Prior downward leg into a swing low + higher-low base
      + local resistance ceiling.
-  2. C-1 (1st Bullish Candle): Strong bullish ignition candle closing near its high.
-  3. C0  (Boxed Candle — BEFORE Breakout): Small-body pause candle formed strictly
-     at or below the local resistance ceiling (has not broken out yet).
-  4. C+1 (Breakout Confirmation Candle): Strong bullish candle closing cleanly
-     ABOVE both C0's high and the local resistance ceiling.
-  5. Symmetry Rule: Body size of C-1 and C+1 must be nearly identical
-     (default max 20% tolerance).
-  6. C+3 Confirmation Rule (evaluated strictly at the close of C+3):
-     - No body close below C-1's low on C+2 or C+3.
-     - Expansion high printed above C0's high within C+1..C+3.
-     - Valid demand zone holding at C+3 close.
+  2. Single Bullish Candle Before Box: C-2 MUST be bearish or doji (NOT bullish).
+     If 2+ consecutive bullish candles precede the box, the pattern is discarded.
+  3. C-1 (1st Bullish Candle): Strong bullish ignition candle closing near its high.
+  4. Box Zone (1 to 5 Pause Candles): 1, 2, 3, 4, or 5 small-body candles formed
+     strictly BEFORE the breakout (at or below local resistance ceiling) and
+     holding above C-1's body midpoint.
+  5. C+1 (Breakout Confirmation Candle): Strong bullish candle immediately after
+     the box, closing cleanly ABOVE both the box high and the local resistance ceiling.
+  6. Symmetry Rule: C-1 and C+1 body sizes must match within max 20% tolerance.
+  7. +3 Confirmation Rule: Evaluated strictly at the 3rd candle after the box ends
+     (C+3) — zero body closes below C-1's low on C+2 or C+3.
 """
 
 from __future__ import annotations
@@ -76,7 +76,9 @@ TIMEFRAMES: Dict[str, str] = {
     "H4": "4h",
 }
 
-CONFIRM_CANDLES = 3  # Fixed confirmation window: C+3 after boxed candle C0
+MIN_BOX_CANDLES = 1
+MAX_BOX_CANDLES = 5
+CONFIRM_CANDLES = 3  # Fixed confirmation window: 3 candles after the box ends
 
 
 # ---------------------------------------------------------------------------
@@ -85,18 +87,20 @@ CONFIRM_CANDLES = 3  # Fixed confirmation window: C+3 after boxed candle C0
 @dataclass
 class ScanConfig:
     lookback_days: int = 90
-    pre_window: int = 25                # Candles inspected before C-1 for base/sweep
-    avg_window: int = 10                # Window for average candle body/range baseline
-    impulse_mult: float = 1.25          # Min body multiple vs avg for C-1 and C+1
-    max_body_diff_ratio: float = 0.20   # Max 20% body difference between C-1 and C+1
-    max_upper_wick_ratio: float = 0.30  # Max upper wick share of C-1 range
-    c0_max_body_ratio: float = 0.55     # Max C0 body vs avg body of (C-1, C+1)
-    min_3c_range_mult: float = 2.2      # Combined C-1..C+1 range vs avg range
-    min_peak_box_mult: float = 1.2      # Min peak above C0 high (in box heights)
-    grade_a_dist_mult: float = 2.0      # Max distance above C0 high at C+3 for Grade A
-    strict_wick_pre_break: bool = False # If True, entire C0 wick must stay <= ceiling
-    require_higher_low: bool = True     # Require higher-low base before C-1
-    include_extended: bool = True       # Include Grade C (strong follow-through)
+    pre_window: int = 25                  # Candles inspected before C-1 for base/sweep
+    avg_window: int = 10                  # Window for average candle body/range baseline
+    impulse_mult: float = 1.25            # Min body multiple vs avg for C-1 and C+1
+    max_body_diff_ratio: float = 0.20     # Max 20% body difference between C-1 and C+1
+    max_upper_wick_ratio: float = 0.30    # Max upper wick share of C-1 range
+    box_max_body_ratio: float = 0.55      # Max body of each box candle vs avg(C-1, C+1)
+    min_peak_box_mult: float = 1.2        # Min peak above box high (in box heights)
+    grade_a_dist_mult: float = 2.0        # Max distance above box high at C+3 for Grade A
+    strict_wick_pre_break: bool = False   # If True, entire box wicks must stay <= ceiling
+    require_single_bull_before: bool = True  # Discard if C-2 is also bullish
+    require_higher_low: bool = True       # Require higher-low base before C-1
+    include_extended: bool = True         # Include Grade C (strong follow-through)
+    min_box_candles: int = MIN_BOX_CANDLES
+    max_box_candles: int = MAX_BOX_CANDLES
 
 
 # ---------------------------------------------------------------------------
@@ -155,7 +159,7 @@ def resample_ohlc(df_1h: pd.DataFrame, tf_rule: str) -> pd.DataFrame:
 
 
 # ---------------------------------------------------------------------------
-# Pattern Detection Engine (BUY Only • C+3 Confirm • 20% C-1/C+1 Symmetry)
+# Pattern Detection Engine (1–5 Box Candles • Single Bull Before • 20% Sym)
 # ---------------------------------------------------------------------------
 def detect_patterns(
     df: pd.DataFrame,
@@ -163,7 +167,7 @@ def detect_patterns(
     timeframe: str,
     cfg: ScanConfig,
 ) -> Tuple[List[dict], pd.DataFrame]:
-    min_needed = cfg.pre_window + cfg.avg_window + CONFIRM_CANDLES + 5
+    min_needed = cfg.pre_window + cfg.avg_window + cfg.max_box_candles + CONFIRM_CANDLES + 3
     if df is None or len(df) < min_needed:
         return [], df
 
@@ -181,66 +185,36 @@ def detect_patterns(
     signals: List[dict] = []
 
     start_idx = max(cfg.pre_window, cfg.avg_window + 2)
-    end_idx = len(df) - CONFIRM_CANDLES  # Must have 3 closed candles after C0
+    end_idx = len(df) - (cfg.min_box_candles + CONFIRM_CANDLES + 1)
 
-    for i in range(start_idx, end_idx):
-        c0_time = times[i]
-        if c0_time < cutoff_dt:
+    for i_prev in range(start_idx, end_idx):
+        # 1. C-1 MUST be bullish
+        if not bullish[i_prev]:
             continue
 
-        i_prev = i - 1
-        i_next = i + 1
-        i_confirm = i + CONFIRM_CANDLES  # C+3
-
-        # Both C-1 and C+1 must be bullish
-        if not (bullish[i_prev] and bullish[i_next]):
+        # 2. ONLY ONE bullish candle immediately before the box (discard if C-2 is bullish)
+        if cfg.require_single_bull_before and bullish[i_prev - 1]:
             continue
 
+        # Check lookback date cutoff on the first box candle
+        i_box_start = i_prev + 1
+        if times[i_box_start] < cutoff_dt:
+            continue
+
+        # Baseline body/range averages before C-1
         base_start = max(0, i_prev - cfg.avg_window)
         avg_body = float(np.mean(bodies[base_start:i_prev]))
         avg_range = float(np.mean(ranges[base_start:i_prev]))
         if avg_body <= 0 or avg_range <= 0:
             continue
 
-        # C-1: Strong bullish ignition candle closing near its high
+        # C-1 must be a strong bullish ignition candle closing near its high
         if bodies[i_prev] < cfg.impulse_mult * avg_body:
             continue
         if ((highs[i_prev] - closes[i_prev]) / ranges[i_prev]) > cfg.max_upper_wick_ratio:
             continue
 
-        # C+1: Strong bullish confirmation candle closing above C0 high
-        box_low = float(lows[i])
-        box_high = float(highs[i])
-        box_height = max(box_high - box_low, avg_range * 0.25)
-
-        if bodies[i_next] < cfg.impulse_mult * avg_body:
-            continue
-        if closes[i_next] <= box_high:
-            continue
-
-        # NEW SYMMETRY RULE:
-        # C-1 and C+1 candle bodies must be almost the same (max 20% tolerance)
-        max_imp_body = max(bodies[i_prev], bodies[i_next])
-        body_diff_ratio = abs(bodies[i_prev] - bodies[i_next]) / max(max_imp_body, 1e-10)
-        if body_diff_ratio > cfg.max_body_diff_ratio:
-            continue
-
-        # C0: Small-body "boxed" pause candle tucked above C-1's body midpoint
-        avg_imp_body = 0.5 * (bodies[i_prev] + bodies[i_next])
-        c_prev_mid = opens[i_prev] + 0.5 * (closes[i_prev] - opens[i_prev])
-        if bodies[i] > cfg.c0_max_body_ratio * avg_imp_body:
-            continue
-        if box_low < c_prev_mid:
-            continue
-
-        # Combined 3-candle displacement size
-        total_3c_range = max(highs[i_prev], highs[i], highs[i_next]) - min(
-            lows[i_prev], lows[i], lows[i_next]
-        )
-        if total_3c_range < cfg.min_3c_range_mult * avg_range:
-            continue
-
-        # Pre-setup base: sweep low, prior drop, higher-low base, resistance ceiling
+        # Pre-setup base checks (shared across all candidate box lengths k=1..5)
         pre_slice_start = max(0, i_prev - cfg.pre_window)
         pre_lows = lows[pre_slice_start:i_prev]
         pre_highs = highs[pre_slice_start:i_prev]
@@ -263,72 +237,121 @@ def detect_patterns(
             if recent_low <= sweep_low:
                 continue
 
-        # STRICT PRE-BREAKOUT CONDITION:
-        # C0 (boxed candle) forms BEFORE breakout (at/below ceiling),
-        # and C+1 confirms breakout (closes cleanly ABOVE ceiling).
-        if cfg.strict_wick_pre_break:
-            c0_before_breakout = box_high <= local_ceiling
-        else:
-            c0_before_breakout = max(opens[i], closes[i]) <= local_ceiling
-
-        if not (c0_before_breakout and closes[i_next] > local_ceiling):
-            continue
-
-        # C+3 CONFIRMATION RULE (checked on C+2 and C+3)
+        c_prev_mid = opens[i_prev] + 0.5 * (closes[i_prev] - opens[i_prev])
         floor_inval = float(lows[i_prev])
-        after_low_bodies = np.minimum(
-            opens[i + 2 : i_confirm + 1], closes[i + 2 : i_confirm + 1]
-        )
-        after_closes = closes[i + 2 : i_confirm + 1]
 
-        if float(np.min(after_closes)) < floor_inval or float(np.min(after_low_bodies)) < floor_inval:
-            continue
+        # Try box sizes k = 1, 2, 3, 4, 5 candles
+        for k in range(cfg.min_box_candles, cfg.max_box_candles + 1):
+            i_box_end = i_box_start + k - 1
+            i_next = i_box_end + 1            # C+1 breakout candle right after box
+            i_confirm = i_box_end + CONFIRM_CANDLES  # C+3 (3rd candle after box ends)
 
-        # Expansion peak across C+1..C+3
-        peak_window = highs[i + 1 : i_confirm + 1]
-        peak_rel = int(np.argmax(peak_window))
-        peak_high = float(peak_window[peak_rel])
-        peak_idx = i + 1 + peak_rel
-        peak_mult = (peak_high - box_high) / box_height
-        if peak_mult < cfg.min_peak_box_mult:
-            continue
+            if i_confirm >= len(df):
+                break
 
-        c3_close = float(closes[i_confirm])
-        c3_time = times[i_confirm]
-        dist_mult = (c3_close - box_high) / box_height
+            # C+1 must be a strong bullish candle confirming breakout
+            if not bullish[i_next]:
+                continue
+            if bodies[i_next] < cfg.impulse_mult * avg_body:
+                continue
 
-        # Grade at C+3
-        if c3_close >= box_low and dist_mult <= cfg.grade_a_dist_mult:
-            grade = "A - Prime Watchlist"
-        elif c3_close >= floor_inval and dist_mult <= 3.5:
-            grade = "B - Valid Holding"
-        elif cfg.include_extended:
-            grade = "C - Extended / Watch"
-        else:
-            continue
+            # 20% body symmetry rule between C-1 and C+1
+            max_imp_body = max(bodies[i_prev], bodies[i_next])
+            body_diff_ratio = abs(bodies[i_prev] - bodies[i_next]) / max(max_imp_body, 1e-10)
+            if body_diff_ratio > cfg.max_body_diff_ratio:
+                continue
 
-        signals.append(
-            {
-                "Pair": pair,
-                "Timeframe": timeframe,
-                "Grade": grade,
-                "C0 Time (UTC)": pd.Timestamp(c0_time).strftime("%Y-%m-%d %H:%M"),
-                "C+3 Time (UTC)": pd.Timestamp(c3_time).strftime("%Y-%m-%d %H:%M"),
-                "Body Diff %": round(body_diff_ratio * 100.0, 1),
-                "Box Low": round(box_low, 5),
-                "Box High": round(box_high, 5),
-                "Ceiling": round(local_ceiling, 5),
-                "C-1 Floor": round(floor_inval, 5),
-                "Peak High": round(peak_high, 5),
-                "C+3 Close": round(c3_close, 5),
-                "Peak (x Box)": round(peak_mult, 2),
-                "Dist to Box (x)": round(dist_mult, 2),
-                "_idx_c0": i,
-                "_idx_peak": peak_idx,
-                "_idx_c3": i_confirm,
-                "_idx_pre_start": pre_slice_start,
-            }
-        )
+            # Validate ALL k candles inside the box zone
+            box_slice = slice(i_box_start, i_box_end + 1)
+            box_opens = opens[box_slice]
+            box_highs = highs[box_slice]
+            box_lows = lows[box_slice]
+            box_closes = closes[box_slice]
+            box_bodies = bodies[box_slice]
+
+            avg_imp_body = 0.5 * (bodies[i_prev] + bodies[i_next])
+
+            # Each box candle must be small-bodied and hold above C-1's body midpoint
+            if float(np.max(box_bodies)) > cfg.box_max_body_ratio * avg_imp_body:
+                continue
+            if float(np.min(box_lows)) < c_prev_mid:
+                continue
+
+            box_low = float(np.min(box_lows))
+            box_high = float(np.max(box_highs))
+            box_height = max(box_high - box_low, avg_range * 0.25)
+
+            # STRICT PRE-BREAKOUT CONDITION:
+            # EVERY boxed candle must form BEFORE breakout (at/below resistance ceiling)
+            if cfg.strict_wick_pre_break:
+                box_before_breakout = float(np.max(box_highs)) <= local_ceiling
+            else:
+                box_before_breakout = float(np.max(np.maximum(box_opens, box_closes))) <= local_ceiling
+
+            if not box_before_breakout:
+                continue
+
+            # C+1 must close cleanly ABOVE both the box high AND resistance ceiling
+            if closes[i_next] <= box_high or closes[i_next] <= local_ceiling:
+                continue
+
+            # +3 CONFIRMATION RULE (check candles C+2 and C+3 after box ends)
+            after_low_bodies = np.minimum(
+                opens[i_next + 1 : i_confirm + 1], closes[i_next + 1 : i_confirm + 1]
+            )
+            after_closes = closes[i_next + 1 : i_confirm + 1]
+
+            if float(np.min(after_closes)) < floor_inval or float(np.min(after_low_bodies)) < floor_inval:
+                continue
+
+            # Peak across C+1..C+3 after box ends
+            peak_window = highs[i_next : i_confirm + 1]
+            peak_rel = int(np.argmax(peak_window))
+            peak_high = float(peak_window[peak_rel])
+            peak_idx = i_next + peak_rel
+            peak_mult = (peak_high - box_high) / box_height
+            if peak_mult < cfg.min_peak_box_mult:
+                continue
+
+            c3_close = float(closes[i_confirm])
+            c3_time = times[i_confirm]
+            dist_mult = (c3_close - box_high) / box_height
+
+            if c3_close >= box_low and dist_mult <= cfg.grade_a_dist_mult:
+                grade = "A - Prime Watchlist"
+            elif c3_close >= floor_inval and dist_mult <= 3.5:
+                grade = "B - Valid Holding"
+            elif cfg.include_extended:
+                grade = "C - Extended / Watch"
+            else:
+                continue
+
+            signals.append(
+                {
+                    "Pair": pair,
+                    "Timeframe": timeframe,
+                    "Box Candles": k,
+                    "Grade": grade,
+                    "Box Start (UTC)": pd.Timestamp(times[i_box_start]).strftime("%Y-%m-%d %H:%M"),
+                    "C+3 Time (UTC)": pd.Timestamp(c3_time).strftime("%Y-%m-%d %H:%M"),
+                    "Body Diff %": round(body_diff_ratio * 100.0, 1),
+                    "Box Low": round(box_low, 5),
+                    "Box High": round(box_high, 5),
+                    "Ceiling": round(local_ceiling, 5),
+                    "C-1 Floor": round(floor_inval, 5),
+                    "Peak High": round(peak_high, 5),
+                    "C+3 Close": round(c3_close, 5),
+                    "Peak (x Box)": round(peak_mult, 2),
+                    "Dist to Box (x)": round(dist_mult, 2),
+                    "_idx_c_prev": i_prev,
+                    "_idx_box_start": i_box_start,
+                    "_idx_box_end": i_box_end,
+                    "_idx_peak": peak_idx,
+                    "_idx_c3": i_confirm,
+                }
+            )
+            # Found the valid box length for this C-1 candle; move to next C-1
+            break
 
     return signals, df
 
@@ -337,10 +360,13 @@ def detect_patterns(
 # Interactive Chart Builder (Plotly)
 # ---------------------------------------------------------------------------
 def build_signal_chart(df: pd.DataFrame, sig: dict) -> go.Figure:
-    i0 = sig["_idx_c0"]
+    i_prev = sig["_idx_c_prev"]
+    i_bs = sig["_idx_box_start"]
+    i_be = sig["_idx_box_end"]
     i3 = sig["_idx_c3"]
+    k = sig["Box Candles"]
 
-    plot_start = max(0, i0 - 26)
+    plot_start = max(0, i_prev - 25)
     plot_end = min(len(df), i3 + 16)
     sub = df.iloc[plot_start:plot_end]
 
@@ -359,14 +385,15 @@ def build_signal_chart(df: pd.DataFrame, sig: dict) -> go.Figure:
         ]
     )
 
-    x_c0 = df.index[i0]
+    x_bs = df.index[i_bs]
+    x_be = df.index[i_be]
     x_c3 = df.index[i3]
     x_end = df.index[min(len(df) - 1, i3 + 5)]
 
-    # Shaded C0 Box (before breakout)
+    # Shaded Box Zone spanning all k box candles and extending past C+3
     fig.add_shape(
         type="rect",
-        x0=df.index[max(0, i0 - 1)],
+        x0=x_bs,
         x1=x_end,
         y0=sig["Box Low"],
         y1=sig["Box High"],
@@ -378,30 +405,31 @@ def build_signal_chart(df: pd.DataFrame, sig: dict) -> go.Figure:
     # C-1 Floor (invalidation line)
     fig.add_shape(
         type="line",
-        x0=df.index[max(0, i0 - 1)],
+        x0=df.index[i_prev],
         x1=x_end,
         y0=sig["C-1 Floor"],
         y1=sig["C-1 Floor"],
         line=dict(color="#D32F2F", width=1.2, dash="dash"),
     )
 
-    # Resistance ceiling
+    # Local Resistance Ceiling
     fig.add_shape(
         type="line",
-        x0=df.index[max(0, i0 - 12)],
-        x1=df.index[min(len(df) - 1, i0 + 3)],
+        x0=df.index[max(0, i_prev - 12)],
+        x1=df.index[min(len(df) - 1, i_be + 3)],
         y0=sig["Ceiling"],
         y1=sig["Ceiling"],
         line=dict(color="#1E88E5", width=1.4, dash="dot"),
     )
 
-    # Vertical marker at exact C+3 confirmation candle
+    # Vertical marker at C+3
     fig.add_vline(x=x_c3, line_width=1.4, line_dash="dashdot", line_color="#FF8F00")
 
+    box_label = f"Box ({k} candle)" if k == 1 else f"Box ({k} candles)"
     fig.add_annotation(
-        x=x_c0,
+        x=x_be,
         y=sig["Box High"],
-        text="C0 Box (Pre-Break)",
+        text=box_label,
         showarrow=True,
         arrowhead=2,
         yshift=16,
@@ -421,7 +449,7 @@ def build_signal_chart(df: pd.DataFrame, sig: dict) -> go.Figure:
     )
 
     fig.add_annotation(
-        x=df.index[max(0, i0 - 10)],
+        x=df.index[max(0, i_prev - 10)],
         y=sig["Ceiling"],
         text="Resistance Ceiling",
         showarrow=False,
@@ -431,8 +459,8 @@ def build_signal_chart(df: pd.DataFrame, sig: dict) -> go.Figure:
 
     fig.update_layout(
         title=(
-            f"🟢 BUY | {sig['Pair']} • {sig['Timeframe']} | {sig['Grade']} | "
-            f"Body Diff: {sig['Body Diff %']}% | C0: {sig['C0 Time (UTC)']} → C+3: {sig['C+3 Time (UTC)']}"
+            f"🟢 BUY | {sig['Pair']} • {sig['Timeframe']} | {box_label} | "
+            f"Body Diff: {sig['Body Diff %']}% | {sig['Grade']}"
         ),
         xaxis_title="Time (UTC)",
         yaxis_title="Price",
@@ -454,11 +482,11 @@ def main() -> None:
         layout="wide",
     )
 
-    st.title("📊 Forex Bullish RBR +3 Pattern Scanner")
+    st.title("📊 Forex Bullish RBR +3 Pattern Scanner (1–5 Box Candles)")
     st.caption(
-        "Scans **H1, H2, and H4** for the **BUY** setup: **C-1** (1st bullish candle) → "
-        "**C0** (boxed candle **before** breakout) → **C+1** (breakout confirmation, "
-        "within **20%** body tolerance of C-1) → confirmed after **3 candles (C+3)**."
+        "Scans **H1, H2, and H4** for the **BUY** setup: **C-2** (bearish/doji) → "
+        "**C-1** (ONLY bullish candle) → **Box (1–5 candles before breakout)** → "
+        "**C+1** (breakout confirmation, **≤20%** body diff vs C-1) → confirmed at **C+3**."
     )
 
     with st.sidebar:
@@ -484,25 +512,34 @@ def main() -> None:
         lookback_days = st.slider("Lookback Window (Days)", min_value=14, max_value=180, value=90, step=1)
 
         with st.expander("Strict Pattern Rules", expanded=False):
+            box_range = st.slider(
+                "Allowed Box Candle Count",
+                min_value=1,
+                max_value=5,
+                value=(1, 5),
+                step=1,
+                help="Allows 1, 2, 3, 4, or 5 small-body pause candles inside the box before breakout.",
+            )
             max_body_diff_pct = st.slider(
                 "C-1 vs C+1 Max Body Difference (%)",
                 min_value=5,
                 max_value=50,
                 value=20,
                 step=1,
-                help="Default 20%: ensures the bullish candle before and after the box are nearly the same size.",
+            )
+            require_single_bull = st.checkbox(
+                "Only 1 Bullish Candle Before Box (Discard if C-2 is Bullish)",
+                value=True,
             )
             strict_wick_pre_break = st.checkbox(
-                "Strict Wick Pre-Breakout (entire C0 wick below ceiling)",
+                "Strict Wick Pre-Breakout (entire box wicks below ceiling)",
                 value=False,
-                help="Unchecked = C0 body stays below ceiling. Checked = even C0's wick cannot pierce the ceiling.",
             )
             pre_window = st.slider("Pre-Setup Lookback (candles)", 12, 50, 25)
             impulse_mult = st.slider("C-1 & C+1 Min Body (× avg)", 1.0, 2.5, 1.25, 0.05)
             max_upper_wick = st.slider("C-1 Max Upper Wick (% range)", 0.10, 0.50, 0.30, 0.05)
-            c0_max_body = st.slider("C0 Max Body (× avg impulse body)", 0.20, 0.80, 0.55, 0.05)
-            min_3c_range = st.slider("Min 3-Candle Range (× avg)", 1.5, 4.0, 2.2, 0.1)
-            min_peak_box = st.slider("Min Peak Above C0 (× box height)", 0.8, 4.0, 1.2, 0.1)
+            box_max_body = st.slider("Box Candle Max Body (× avg impulse body)", 0.20, 0.80, 0.55, 0.05)
+            min_peak_box = st.slider("Min Peak Above Box (× box height)", 0.8, 4.0, 1.2, 0.1)
             grade_a_dist = st.slider("Grade A Max Dist at C+3 (× box)", 0.5, 4.0, 2.0, 0.1)
             require_hl = st.checkbox("Require Higher-Low Base Before C-1", value=True)
             include_c = st.checkbox("Show Grade C (Extended)", value=True)
@@ -529,13 +566,15 @@ def main() -> None:
         impulse_mult=impulse_mult,
         max_body_diff_ratio=max_body_diff_pct / 100.0,
         max_upper_wick_ratio=max_upper_wick,
-        c0_max_body_ratio=c0_max_body,
-        min_3c_range_mult=min_3c_range,
+        box_max_body_ratio=box_max_body,
         min_peak_box_mult=min_peak_box,
         grade_a_dist_mult=grade_a_dist,
         strict_wick_pre_break=strict_wick_pre_break,
+        require_single_bull_before=require_single_bull,
         require_higher_low=require_hl,
         include_extended=include_c,
+        min_box_candles=box_range[0],
+        max_box_candles=box_range[1],
     )
 
     if run_scan:
@@ -601,8 +640,9 @@ def main() -> None:
     display_cols = [
         "Pair",
         "Timeframe",
+        "Box Candles",
         "Grade",
-        "C0 Time (UTC)",
+        "Box Start (UTC)",
         "C+3 Time (UTC)",
         "Body Diff %",
         "Box Low",
@@ -628,7 +668,7 @@ def main() -> None:
     c4.metric("Unique Pairs Found", int(df_all["Pair"].nunique()))
 
     # Filters
-    f1, f2 = st.columns(2)
+    f1, f2, f3 = st.columns(3)
     grade_filter = f1.multiselect(
         "Filter by Grade",
         options=sorted(df_all["Grade"].unique().tolist()),
@@ -639,9 +679,16 @@ def main() -> None:
         options=sorted(df_all["Timeframe"].unique().tolist()),
         default=sorted(df_all["Timeframe"].unique().tolist()),
     )
+    box_filter = f3.multiselect(
+        "Filter by Box Candles",
+        options=sorted(df_all["Box Candles"].unique().tolist()),
+        default=sorted(df_all["Box Candles"].unique().tolist()),
+    )
 
     filtered_df = df_all[
-        df_all["Grade"].isin(grade_filter) & df_all["Timeframe"].isin(tf_filter)
+        df_all["Grade"].isin(grade_filter)
+        & df_all["Timeframe"].isin(tf_filter)
+        & df_all["Box Candles"].isin(box_filter)
     ].reset_index(drop=True)
 
     st.subheader(f"🟢 BUY Shortlist ({len(filtered_df)})")
@@ -650,16 +697,16 @@ def main() -> None:
     st.download_button(
         "⬇️ Download BUY Shortlist (CSV)",
         data=filtered_df.to_csv(index=False).encode("utf-8"),
-        file_name=f"forex_buy_rbr_c3_{dt.datetime.utcnow().strftime('%Y%m%d')}.csv",
+        file_name=f"forex_buy_rbr_1to5box_c3_{dt.datetime.utcnow().strftime('%Y%m%d')}.csv",
         mime="text/csv",
     )
 
     # Interactive Chart Verification
     st.subheader("Interactive Chart Verification")
     sig_lookup = {
-        f"🟢 {s['Pair']} | {s['Timeframe']} | Diff {s['Body Diff %']}% | C0: {s['C0 Time (UTC)']} | {s['Grade']}": s
+        f"🟢 {s['Pair']} | {s['Timeframe']} | Box={s['Box Candles']} | Diff {s['Body Diff %']}% | {s['Box Start (UTC)']} | {s['Grade']}": s
         for s in signals
-        if s["Grade"] in grade_filter and s["Timeframe"] in tf_filter
+        if s["Grade"] in grade_filter and s["Timeframe"] in tf_filter and s["Box Candles"] in box_filter
     }
     if sig_lookup:
         selected_label = st.selectbox("Select a signal to inspect:", options=list(sig_lookup.keys()))
