@@ -1,8 +1,5 @@
 from __future__ import annotations
 
-import argparse
-import csv
-import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
@@ -10,9 +7,16 @@ from typing import Dict, List, Optional, Tuple
 
 import pandas as pd
 import requests
+import streamlit as st
 
 DEFAULT_BASE_URL = "https://api.binance.com"
 TIMEOUT = 15
+
+st.set_page_config(
+    page_title="Binance 6-Candle Pattern Scanner",
+    page_icon="📊",
+    layout="wide",
+)
 
 
 @dataclass
@@ -27,13 +31,9 @@ class MatchResult:
     score: float
 
 
-def log(msg: str) -> None:
-    print(msg, flush=True)
-
-
 def create_session(proxy: Optional[str] = None) -> requests.Session:
     session = requests.Session()
-    session.headers.update({"User-Agent": "binance-pattern-scanner/1.1"})
+    session.headers.update({"User-Agent": "binance-streamlit-scanner/1.0"})
     if proxy:
         session.proxies.update({"http": proxy, "https": proxy})
     return session
@@ -60,12 +60,10 @@ def get_binance_pairs(
         quote_ok = item.get("quoteAsset") == quote_asset
         sym = item.get("symbol", "")
         if market == "futures":
-            type_ok = item.get("contractType") == "PERPETUAL"
-            if status_ok and quote_ok and type_ok:
+            if status_ok and quote_ok and item.get("contractType") == "PERPETUAL":
                 symbols.append(sym)
         else:
-            spot_ok = item.get("isSpotTradingAllowed", True)
-            if status_ok and quote_ok and spot_ok:
+            if status_ok and quote_ok and item.get("isSpotTradingAllowed", True):
                 if not sym.endswith(("UPUSDT", "DOWNUSDT", "BULLUSDT", "BEARUSDT")):
                     symbols.append(sym)
     return sorted(symbols)
@@ -96,8 +94,7 @@ def fetch_klines(
                 time.sleep(1.5 * (attempt + 1))
                 continue
             if resp.status_code in (403, 451):
-                last_err = f"HTTP {resp.status_code} (blocked/restricted)"
-                return None, last_err
+                return None, f"HTTP {resp.status_code} (blocked/restricted)"
             resp.raise_for_status()
             raw = resp.json()
             if not isinstance(raw, list) or len(raw) < 20:
@@ -111,6 +108,7 @@ def fetch_klines(
                     "taker_quote", "ignore",
                 ],
             )
+            # Exclude currently forming candle
             df = df.iloc[:-1].copy()
             for col in ("open", "high", "low", "close", "volume"):
                 df[col] = df[col].astype(float)
@@ -242,121 +240,69 @@ def scan_symbol_timeframe(
     return matches, None
 
 
-def prompt_int(msg: str, min_val: int, max_val: int, default: int) -> int:
-    raw = input(f"{msg} [{min_val}-{max_val}, default {default}]: ").strip()
-    if not raw:
-        return default
-    val = int(raw)
-    if not (min_val <= val <= max_val):
-        raise ValueError(f"Value must be between {min_val} and {max_val}.")
-    return val
+# ── UI Layout ────────────────────────────────────────────────────────────────
+st.title("📊 Binance 6-Candle Pattern Scanner")
+st.caption(
+    "Scans Binance pairs for: 3 small/indecision candles → bearish engulfing candle → "
+    "strong bullish breakout closing above prior 4 candles → small continuation/rejection candle."
+)
 
+with st.sidebar:
+    st.header("Scanner Settings")
+    market = st.selectbox("Market", ["spot", "futures"], index=0)
+    timeframes = st.multiselect("Timeframes", ["1d", "4h"], default=["1d", "4h"])
+    lookback = st.slider(
+        "Candles back to search (0–150)",
+        min_value=0,
+        max_value=150,
+        value=50,
+        help="0 checks only the most recently closed 6-candle window.",
+    )
+    quote = st.text_input("Quote Asset", value="USDT").strip().upper() or "USDT"
+    mode = st.selectbox("Strictness", ["balanced", "loose"], index=1)
+    workers = st.slider("Parallel Workers", min_value=2, max_value=16, value=10)
+    proxy_input = st.text_input("HTTP/HTTPS Proxy (optional)", value="").strip()
+    proxy = proxy_input or None
+    run_btn = st.button("🚀 Run Scan", type="primary", use_container_width=True)
 
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Binance 6-Candle Pattern Scanner")
-    parser.add_argument("--tf", choices=["1d", "4h", "both"], default=None)
-    parser.add_argument("--lookback", type=int, default=None)
-    parser.add_argument("--quote", type=str, default=None)
-    parser.add_argument("--mode", choices=["balanced", "loose"], default=None)
-    parser.add_argument("--market", choices=["spot", "futures"], default=None)
-    parser.add_argument("--base-url", type=str, default=None)
-    parser.add_argument("--proxy", type=str, default=None)
-    parser.add_argument("--workers", type=int, default=10)
-    parser.add_argument("--non-interactive", action="store_true")
-    return parser.parse_args()
+base_url = "https://fapi.binance.com" if market == "futures" else DEFAULT_BASE_URL
 
-
-def main() -> None:
-    args = parse_args()
-    log("=== Binance 6-Candle Pattern Scanner ===")
-
-    interactive = not args.non_interactive and sys.stdin.isatty()
-
-    if args.market:
-        market = args.market
-    elif interactive:
-        market = (input("Market (spot or futures) [default: spot]: ").strip().lower() or "spot")
-    else:
-        market = "spot"
-    if market not in ("spot", "futures"):
-        market = "spot"
-
-    if args.base_url:
-        base_url = args.base_url
-    else:
-        base_url = "https://fapi.binance.com" if market == "futures" else DEFAULT_BASE_URL
-
-    if args.tf:
-        tf_input = args.tf
-    elif interactive:
-        tf_input = (input("Timeframe (1d, 4h, or both) [default: both]: ").strip().lower() or "both")
-    else:
-        tf_input = "both"
-
-    if tf_input == "both":
-        timeframes = ["1d", "4h"]
-    elif tf_input in ("1d", "4h"):
-        timeframes = [tf_input]
-    else:
-        raise ValueError("Invalid timeframe. Choose 1d, 4h, or both.")
-
-    if args.lookback is not None:
-        lookback = args.lookback
-        if not (0 <= lookback <= 150):
-            raise ValueError("lookback must be between 0 and 150.")
-    elif interactive:
-        lookback = prompt_int("How many candles back to search", 0, 150, 50)
-    else:
-        lookback = 50
-
-    if args.quote:
-        quote = args.quote.upper()
-    elif interactive:
-        quote = (input("Quote asset [default: USDT]: ").strip().upper() or "USDT")
-    else:
-        quote = "USDT"
-
-    if args.mode:
-        mode = args.mode
-    elif interactive:
-        mode = (input("Strictness (balanced or loose) [default: balanced]: ").strip().lower() or "balanced")
-    else:
-        mode = "balanced"
-    if mode not in ("balanced", "loose"):
-        mode = "balanced"
-
-    proxy = args.proxy
-    if not proxy and interactive:
-        p_in = input("HTTP/HTTPS proxy (optional, press Enter to skip): ").strip()
-        proxy = p_in or None
+if run_btn:
+    if not timeframes:
+        st.warning("Select at least one timeframe (1d or 4h).")
+        st.stop()
 
     session = create_session(proxy=proxy)
-    try:
-        symbols = get_binance_pairs(session, base_url=base_url, quote_asset=quote, market=market)
-    except Exception as exc:
-        log(f"ERROR: Failed to fetch Binance pairs from {base_url}: {exc}")
-        log("Tip: If Binance is blocked in your region, try --market futures, --proxy http://127.0.0.1:PORT, or --base-url.")
-        sys.exit(1)
+    with st.spinner(f"Fetching active {market} {quote} pairs from Binance..."):
+        try:
+            symbols = get_binance_pairs(session, base_url=base_url, quote_asset=quote, market=market)
+        except Exception as exc:
+            st.error(f"Failed to fetch Binance pairs from `{base_url}`: {exc}")
+            st.info("If Binance Spot is blocked in your region (HTTP 403/451), switch Market to **futures** or add a proxy.")
+            st.stop()
 
     if not symbols:
-        log(f"No active {market} {quote} pairs returned.")
-        sys.exit(1)
+        st.warning(f"No active {market} {quote} pairs returned.")
+        st.stop()
 
-    # Quick connectivity check on first symbol
     test_df, test_err = fetch_klines(session, base_url, symbols[0], timeframes[0], market=market, limit=30)
     if test_df is None:
-        log(f"ERROR: Kline check failed for {symbols[0]} ({timeframes[0]}): {test_err}")
-        log("Tip: Check your network/VPN/proxy or try --market futures.")
-        sys.exit(1)
+        st.error(f"Connectivity check failed for `{symbols[0]}` ({timeframes[0]}): {test_err}")
+        st.info("If running on Streamlit Cloud, Binance sometimes restricts US cloud IPs (HTTP 451). Try switching to **futures** or using a proxy.")
+        st.stop()
 
-    log(f"Loaded {len(symbols)} {market} {quote} pairs. Scanning {timeframes} (0..{lookback} candles ago)...")
+    tasks = [(sym, tf) for tf in timeframes for sym in symbols]
+    total_tasks = len(tasks)
+    st.info(f"Scanning **{len(symbols)}** {market} {quote} pairs across **{', '.join(timeframes)}** ({total_tasks} checks, lookback `0–{lookback}` candles)...")
+
+    progress_bar = st.progress(0.0)
+    status_text = st.empty()
 
     all_matches: List[MatchResult] = []
     errors: Dict[str, int] = {}
-    tasks = [(sym, tf) for tf in timeframes for sym in symbols]
-
     completed = 0
-    with ThreadPoolExecutor(max_workers=max(1, args.workers)) as executor:
+
+    with ThreadPoolExecutor(max_workers=workers) as executor:
         futures = {
             executor.submit(
                 scan_symbol_timeframe, sym, tf, lookback, mode, base_url, market, proxy
@@ -370,35 +316,51 @@ def main() -> None:
                 errors[err] = errors.get(err, 0) + 1
             if res:
                 all_matches.extend(res)
-            if completed % 250 == 0 or completed == len(tasks):
-                log(f"Progress: {completed}/{len(tasks)} checks | Matches so far: {len(all_matches)}")
+            if completed % 10 == 0 or completed == total_tasks:
+                progress_bar.progress(completed / total_tasks)
+                status_text.text(f"Progress: {completed}/{total_tasks} checks | Matches found: {len(all_matches)}")
+
+    progress_bar.progress(1.0)
 
     if errors:
-        log(f"Warnings/errors encountered: {errors}")
+        with st.expander(f"Warnings / Skipped ({sum(errors.values())} requests)"):
+            st.json(errors)
 
-    all_matches.sort(key=lambda m: (m.timeframe, m.candles_ago, -m.score))
-
-    log(f"\nTotal matches found: {len(all_matches)}")
-    for m in all_matches[:100]:
-        log(
-            f"[{m.timeframe}] {m.symbol:<14} | ago={m.candles_ago:<3} | "
-            f"{m.window_start} -> {m.window_end} | c4_close={m.c4_close:.6g} | "
-            f"c5={m.c5_shape:<22} | score={m.score}"
+    if not all_matches:
+        st.warning("No matching 6-candle patterns found. Try switching Strictness to **loose** or increasing the lookback slider.")
+    else:
+        all_matches.sort(key=lambda m: (m.timeframe, m.candles_ago, -m.score))
+        df_out = pd.DataFrame(
+            [
+                {
+                    "Timeframe": m.timeframe,
+                    "Symbol": m.symbol,
+                    "Candles Ago": m.candles_ago,
+                    "Window Start (UTC)": m.window_start,
+                    "Window End (UTC)": m.window_end,
+                    "C4 Close": m.c4_close,
+                    "C5 Shape": m.c5_shape,
+                    "Score": m.score,
+                }
+                for m in all_matches
+            ]
         )
+        st.success(f"Found **{len(df_out)}** matching pattern(s)!")
+        st.dataframe(df_out, use_container_width=True, hide_index=True)
 
-    if all_matches:
-        out_file = "pattern_matches.csv"
-        with open(out_file, "w", newline="", encoding="utf-8") as f:
-            writer = csv.writer(f)
-            writer.writerow(
-                ["timeframe", "symbol", "candles_ago", "window_start", "window_end", "c4_close", "c5_shape", "score"]
-            )
-            for m in all_matches:
-                writer.writerow(
-                    [m.timeframe, m.symbol, m.candles_ago, m.window_start, m.window_end, m.c4_close, m.c5_shape, m.score]
-                )
-        log(f"\nSaved all matches to {out_file}")
-
-
-if __name__ == "__main__":
-    main()
+        csv_bytes = df_out.to_csv(index=False).encode("utf-8")
+        st.download_button(
+            label="⬇️ Download Results (CSV)",
+            data=csv_bytes,
+            file_name="pattern_matches.csv",
+            mime="text/csv",
+        )
+else:
+    st.markdown(
+        """
+        ### How to use
+        1. Set your **Market**, **Timeframes**, **Candles back to search (0–150)**, and **Strictness** in the left sidebar.
+        2. Click **🚀 Run Scan**.
+        3. Review matched pairs in the table and download as CSV if needed.
+        """
+    )

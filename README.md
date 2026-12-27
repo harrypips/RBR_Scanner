@@ -1,32 +1,16 @@
-# Binance Custom 6-Candle Pattern Scanner
+# Binance 6-Candle Pattern Scanner (Streamlit)
 
-Scans Binance Spot or USD-M Futures pairs on **1d** and/or **4h** timeframes for a configurable 6-candle sequence within a user-selected lookback window (**0 to 150 candles**).
+Interactive Streamlit web app to scan Binance Spot or USD-M Futures pairs on **1d** and **4h** timeframes for a custom 6-candle pattern across a `0–150` candle lookback window.
 
-## Setup
+## Run Locally
 
 ```bash
-python -m venv .venv
-source .venv/bin/activate   # On Windows: .venv\Scripts\activate
 pip install -r requirements.txt
+streamlit run app.py
 ```
 
-## Run (Interactive)
+## Deploy on Streamlit Community Cloud
 
-```bash
-python app.py
-```
-
-## Run (CLI Flags / Non-Interactive)
-
-```bash
-python app.py --market spot --tf both --lookback 50 --quote USDT --mode loose --non-interactive
-```
-
-Optional flags:
-- `--proxy http://127.0.0.1:7890`
-- `--market futures`
-- `--workers 8`
-
-## Troubleshooting
-- If Binance Spot returns `HTTP 403` or `HTTP 451` in your region, try `--market futures` or pass `--proxy`.
-- Matches are saved to `pattern_matches.csv`.
+1. Push `app.py`, `requirements.txt`, `README.md`, and `.gitignore` to your GitHub repository.
+2. Go to [share.streamlit.io](https://share.streamlit.io), select your repo, and set **Main file path** to `app.py`.
+3. Click **Deploy**.
