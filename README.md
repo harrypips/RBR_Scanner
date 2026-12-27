@@ -1,6 +1,6 @@
 # Binance Custom 6-Candle Pattern Scanner
 
-Scans Binance Spot USDT pairs on **1d** and/or **4h** timeframes for a configurable 6-candle sequence within a user-selected lookback window (**0 to 150 candles**).
+Scans Binance Spot or USD-M Futures pairs on **1d** and/or **4h** timeframes for a configurable 6-candle sequence within a user-selected lookback window (**0 to 150 candles**).
 
 ## Setup
 
@@ -10,21 +10,23 @@ source .venv/bin/activate   # On Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 ```
 
-## Run
+## Run (Interactive)
 
 ```bash
 python app.py
 ```
 
-You will be prompted for:
-1. Timeframe (`1d`, `4h`, or `both`)
-2. Lookback range (`0` to `150` candles from the latest closed candle)
-3. Quote asset filter (default: `USDT`)
-4. Strictness mode (`balanced` or `loose`)
+## Run (CLI Flags / Non-Interactive)
 
-Matches are printed in the terminal and optionally saved to `pattern_matches.csv`.
+```bash
+python app.py --market spot --tf both --lookback 50 --quote USDT --mode loose --non-interactive
+```
 
-## Notes
-- Uses Binance public REST endpoints (`/api/v3/exchangeInfo` and `/api/v3/klines`); no API key required.
-- Respects rate limits with bounded concurrency and retry/backoff handling.
-- Pattern detection is heuristic—always verify matches visually on TradingView.
+Optional flags:
+- `--proxy http://127.0.0.1:7890`
+- `--market futures`
+- `--workers 8`
+
+## Troubleshooting
+- If Binance Spot returns `HTTP 403` or `HTTP 451` in your region, try `--market futures` or pass `--proxy`.
+- Matches are saved to `pattern_matches.csv`.
