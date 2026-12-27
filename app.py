@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
@@ -9,8 +8,20 @@ import pandas as pd
 import requests
 import streamlit as st
 
-DEFAULT_BASE_URL = "https://api.binance.com"
 TIMEOUT = 15
+
+SPOT_BASE_URLS = [
+    "https://data-api.binance.vision",
+    "https://api.binance.com",
+    "https://api1.binance.com",
+    "https://api2.binance.com",
+    "https://api3.binance.com",
+    "https://api4.binance.com",
+]
+
+FUTURES_BASE_URLS = [
+    "https://fapi.binance.com",
+]
 
 st.set_page_config(
     page_title="Binance 6-Candle Pattern Scanner",
@@ -31,42 +42,55 @@ class MatchResult:
     score: float
 
 
-def create_session(proxy: Optional[str] = None) -> requests.Session:
+def create_session() -> requests.Session:
     session = requests.Session()
-    session.headers.update({"User-Agent": "binance-streamlit-scanner/1.0"})
-    if proxy:
-        session.proxies.update({"http": proxy, "https": proxy})
+    session.headers.update({"User-Agent": "binance-streamlit-scanner/2.0"})
     return session
+
+
+def candidate_base_urls(market: str, custom_url: str = "") -> List[str]:
+    urls: List[str] = []
+    if custom_url.strip():
+        urls.append(custom_url.strip().rstrip("/"))
+    defaults = FUTURES_BASE_URLS if market == "futures" else SPOT_BASE_URLS
+    for u in defaults:
+        if u not in urls:
+            urls.append(u)
+    return urls
 
 
 def get_binance_pairs(
     session: requests.Session,
-    base_url: str,
-    quote_asset: str = "USDT",
     market: str = "spot",
-) -> List[str]:
-    if market == "futures":
-        url = f"{base_url.rstrip('/')}/fapi/v1/exchangeInfo"
-    else:
-        url = f"{base_url.rstrip('/')}/api/v3/exchangeInfo"
+    quote_asset: str = "USDT",
+    custom_url: str = "",
+) -> Tuple[List[str], Optional[str], List[str]]:
+    errors: List[str] = []
+    for base_url in candidate_base_urls(market, custom_url):
+        endpoint = "/fapi/v1/exchangeInfo" if market == "futures" else "/api/v3/exchangeInfo"
+        url = f"{base_url}{endpoint}"
+        try:
+            resp = session.get(url, timeout=TIMEOUT)
+            resp.raise_for_status()
+            data = resp.json()
 
-    resp = session.get(url, timeout=TIMEOUT)
-    resp.raise_for_status()
-    data = resp.json()
-
-    symbols: List[str] = []
-    for item in data.get("symbols", []):
-        status_ok = item.get("status") == "TRADING"
-        quote_ok = item.get("quoteAsset") == quote_asset
-        sym = item.get("symbol", "")
-        if market == "futures":
-            if status_ok and quote_ok and item.get("contractType") == "PERPETUAL":
-                symbols.append(sym)
-        else:
-            if status_ok and quote_ok and item.get("isSpotTradingAllowed", True):
-                if not sym.endswith(("UPUSDT", "DOWNUSDT", "BULLUSDT", "BEARUSDT")):
-                    symbols.append(sym)
-    return sorted(symbols)
+            symbols: List[str] = []
+            for item in data.get("symbols", []):
+                status_ok = item.get("status") == "TRADING"
+                quote_ok = item.get("quoteAsset") == quote_asset
+                sym = item.get("symbol", "")
+                if market == "futures":
+                    if status_ok and quote_ok and item.get("contractType") == "PERPETUAL":
+                        symbols.append(sym)
+                else:
+                    if status_ok and quote_ok and item.get("isSpotTradingAllowed", True):
+                        if not sym.endswith(("UPUSDT", "DOWNUSDT", "BULLUSDT", "BEARUSDT")):
+                            symbols.append(sym)
+            if symbols:
+                return sorted(symbols), base_url, errors
+        except Exception as exc:
+            errors.append(f"{base_url}: {exc}")
+    return [], None, errors
 
 
 def fetch_klines(
@@ -76,13 +100,10 @@ def fetch_klines(
     interval: str,
     market: str = "spot",
     limit: int = 220,
-    retries: int = 3,
+    retries: int = 2,
 ) -> Tuple[Optional[pd.DataFrame], Optional[str]]:
-    if market == "futures":
-        url = f"{base_url.rstrip('/')}/fapi/v1/klines"
-    else:
-        url = f"{base_url.rstrip('/')}/api/v3/klines"
-
+    endpoint = "/fapi/v1/klines" if market == "futures" else "/api/v3/klines"
+    url = f"{base_url}{endpoint}"
     params = {"symbol": symbol, "interval": interval, "limit": limit}
     last_err: Optional[str] = None
 
@@ -91,10 +112,10 @@ def fetch_klines(
             resp = session.get(url, params=params, timeout=TIMEOUT)
             if resp.status_code == 429:
                 last_err = "HTTP 429 (rate limited)"
-                time.sleep(1.5 * (attempt + 1))
+                time.sleep(1.0 * (attempt + 1))
                 continue
             if resp.status_code in (403, 451):
-                return None, f"HTTP {resp.status_code} (blocked/restricted)"
+                return None, f"HTTP {resp.status_code}"
             resp.raise_for_status()
             raw = resp.json()
             if not isinstance(raw, list) or len(raw) < 20:
@@ -108,7 +129,6 @@ def fetch_klines(
                     "taker_quote", "ignore",
                 ],
             )
-            # Exclude currently forming candle
             df = df.iloc[:-1].copy()
             for col in ("open", "high", "low", "close", "volume"):
                 df[col] = df[col].astype(float)
@@ -116,7 +136,7 @@ def fetch_klines(
             return df.reset_index(drop=True), None
         except Exception as exc:
             last_err = str(exc)
-            time.sleep(0.5 * (attempt + 1))
+            time.sleep(0.3 * (attempt + 1))
     return None, last_err
 
 
@@ -200,50 +220,10 @@ def check_six_candle_window(
     return True, c5_shape, score
 
 
-def scan_symbol_timeframe(
-    symbol: str,
-    timeframe: str,
-    lookback: int,
-    mode: str,
-    base_url: str,
-    market: str,
-    proxy: Optional[str],
-) -> Tuple[List[MatchResult], Optional[str]]:
-    session = create_session(proxy=proxy)
-    limit = min(500, lookback + 30)
-    df, err = fetch_klines(session, base_url, symbol, timeframe, market=market, limit=limit)
-    if df is None or len(df) < 6:
-        return [], err
-
-    matches: List[MatchResult] = []
-    n = len(df)
-    max_offset = min(lookback, n - 6)
-
-    for offset in range(max_offset + 1):
-        end_idx = n - 1 - offset
-        start_idx = end_idx - 5
-        window = df.iloc[start_idx : end_idx + 1]
-        matched, c5_shape, score = check_six_candle_window(window, mode=mode)
-        if matched:
-            matches.append(
-                MatchResult(
-                    symbol=symbol,
-                    timeframe=timeframe,
-                    candles_ago=offset,
-                    window_start=df.loc[start_idx, "open_time"].strftime("%Y-%m-%d %H:%M"),
-                    window_end=df.loc[end_idx, "open_time"].strftime("%Y-%m-%d %H:%M"),
-                    c4_close=float(df.loc[end_idx - 1, "close"]),
-                    c5_shape=c5_shape,
-                    score=score,
-                )
-            )
-    return matches, None
-
-
 # ── UI Layout ────────────────────────────────────────────────────────────────
 st.title("📊 Binance 6-Candle Pattern Scanner")
 st.caption(
-    "Scans Binance pairs for: 3 small/indecision candles → bearish engulfing candle → "
+    "Scans Binance pairs sequentially for: 3 small/indecision candles → bearish engulfing candle → "
     "strong bullish breakout closing above prior 4 candles → small continuation/rejection candle."
 )
 
@@ -260,74 +240,90 @@ with st.sidebar:
     )
     quote = st.text_input("Quote Asset", value="USDT").strip().upper() or "USDT"
     mode = st.selectbox("Strictness", ["balanced", "loose"], index=1)
-    workers = st.slider("Parallel Workers", min_value=2, max_value=16, value=10)
-    proxy_input = st.text_input("HTTP/HTTPS Proxy (optional)", value="").strip()
-    proxy = proxy_input or None
+    max_pairs = st.number_input("Max pairs to scan (0 = all)", min_value=0, max_value=2000, value=0, step=50)
+    delay_ms = st.slider("Delay between requests (ms)", min_value=0, max_value=500, value=40, step=10)
+    custom_url = st.text_input("Custom Base URL (optional)", value="")
     run_btn = st.button("🚀 Run Scan", type="primary", use_container_width=True)
-
-base_url = "https://fapi.binance.com" if market == "futures" else DEFAULT_BASE_URL
 
 if run_btn:
     if not timeframes:
         st.warning("Select at least one timeframe (1d or 4h).")
         st.stop()
 
-    session = create_session(proxy=proxy)
-    with st.spinner(f"Fetching active {market} {quote} pairs from Binance..."):
-        try:
-            symbols = get_binance_pairs(session, base_url=base_url, quote_asset=quote, market=market)
-        except Exception as exc:
-            st.error(f"Failed to fetch Binance pairs from `{base_url}`: {exc}")
-            st.info("If Binance Spot is blocked in your region (HTTP 403/451), switch Market to **futures** or add a proxy.")
-            st.stop()
+    session = create_session()
+    with st.spinner(f"Connecting to Binance {market} endpoints..."):
+        symbols, active_url, endpoint_errors = get_binance_pairs(
+            session, market=market, quote_asset=quote, custom_url=custom_url
+        )
 
-    if not symbols:
-        st.warning(f"No active {market} {quote} pairs returned.")
+    if not symbols or not active_url:
+        st.error("Could not load Binance pairs from any endpoint.")
+        if endpoint_errors:
+            with st.expander("Endpoint errors"):
+                for err in endpoint_errors:
+                    st.write(f"- {err}")
         st.stop()
 
-    test_df, test_err = fetch_klines(session, base_url, symbols[0], timeframes[0], market=market, limit=30)
-    if test_df is None:
-        st.error(f"Connectivity check failed for `{symbols[0]}` ({timeframes[0]}): {test_err}")
-        st.info("If running on Streamlit Cloud, Binance sometimes restricts US cloud IPs (HTTP 451). Try switching to **futures** or using a proxy.")
-        st.stop()
+    if max_pairs > 0:
+        symbols = symbols[: int(max_pairs)]
 
-    tasks = [(sym, tf) for tf in timeframes for sym in symbols]
-    total_tasks = len(tasks)
-    st.info(f"Scanning **{len(symbols)}** {market} {quote} pairs across **{', '.join(timeframes)}** ({total_tasks} checks, lookback `0–{lookback}` candles)...")
+    st.info(
+        f"Connected via `{active_url}` • Scanning **{len(symbols)}** {market} {quote} pairs "
+        f"across **{', '.join(timeframes)}** (lookback `0–{lookback}` candles)..."
+    )
 
     progress_bar = st.progress(0.0)
     status_text = st.empty()
 
     all_matches: List[MatchResult] = []
-    errors: Dict[str, int] = {}
-    completed = 0
+    skipped_errors: Dict[str, int] = {}
+    total_checks = len(symbols) * len(timeframes)
+    done = 0
+    limit = min(500, lookback + 30)
 
-    with ThreadPoolExecutor(max_workers=workers) as executor:
-        futures = {
-            executor.submit(
-                scan_symbol_timeframe, sym, tf, lookback, mode, base_url, market, proxy
-            ): (sym, tf)
-            for sym, tf in tasks
-        }
-        for fut in as_completed(futures):
-            completed += 1
-            res, err = fut.result()
+    for tf in timeframes:
+        for sym in symbols:
+            done += 1
+            df, err = fetch_klines(session, active_url, sym, tf, market=market, limit=limit)
             if err:
-                errors[err] = errors.get(err, 0) + 1
-            if res:
-                all_matches.extend(res)
-            if completed % 10 == 0 or completed == total_tasks:
-                progress_bar.progress(completed / total_tasks)
-                status_text.text(f"Progress: {completed}/{total_tasks} checks | Matches found: {len(all_matches)}")
+                skipped_errors[err] = skipped_errors.get(err, 0) + 1
+            elif df is not None and len(df) >= 6:
+                n = len(df)
+                max_offset = min(lookback, n - 6)
+                for offset in range(max_offset + 1):
+                    end_idx = n - 1 - offset
+                    start_idx = end_idx - 5
+                    window = df.iloc[start_idx : end_idx + 1]
+                    matched, c5_shape, score = check_six_candle_window(window, mode=mode)
+                    if matched:
+                        all_matches.append(
+                            MatchResult(
+                                symbol=sym,
+                                timeframe=tf,
+                                candles_ago=offset,
+                                window_start=df.loc[start_idx, "open_time"].strftime("%Y-%m-%d %H:%M"),
+                                window_end=df.loc[end_idx, "open_time"].strftime("%Y-%m-%d %H:%M"),
+                                c4_close=float(df.loc[end_idx - 1, "close"]),
+                                c5_shape=c5_shape,
+                                score=score,
+                            )
+                        )
+
+            if done % 15 == 0 or done == total_checks:
+                progress_bar.progress(done / total_checks)
+                status_text.text(f"Progress: {done}/{total_checks} | Matches: {len(all_matches)}")
+
+            if delay_ms > 0:
+                time.sleep(delay_ms / 1000.0)
 
     progress_bar.progress(1.0)
 
-    if errors:
-        with st.expander(f"Warnings / Skipped ({sum(errors.values())} requests)"):
-            st.json(errors)
+    if skipped_errors:
+        with st.expander(f"Skipped requests ({sum(skipped_errors.values())})"):
+            st.json(skipped_errors)
 
     if not all_matches:
-        st.warning("No matching 6-candle patterns found. Try switching Strictness to **loose** or increasing the lookback slider.")
+        st.warning("No matching 6-candle patterns found. Try **loose** strictness or a wider lookback.")
     else:
         all_matches.sort(key=lambda m: (m.timeframe, m.candles_ago, -m.score))
         df_out = pd.DataFrame(
@@ -348,10 +344,9 @@ if run_btn:
         st.success(f"Found **{len(df_out)}** matching pattern(s)!")
         st.dataframe(df_out, use_container_width=True, hide_index=True)
 
-        csv_bytes = df_out.to_csv(index=False).encode("utf-8")
         st.download_button(
             label="⬇️ Download Results (CSV)",
-            data=csv_bytes,
+            data=df_out.to_csv(index=False).encode("utf-8"),
             file_name="pattern_matches.csv",
             mime="text/csv",
         )
@@ -359,8 +354,8 @@ else:
     st.markdown(
         """
         ### How to use
-        1. Set your **Market**, **Timeframes**, **Candles back to search (0–150)**, and **Strictness** in the left sidebar.
+        1. Set **Market**, **Timeframes**, **Candles back to search (0–150)**, and **Strictness** in the sidebar.
         2. Click **🚀 Run Scan**.
-        3. Review matched pairs in the table and download as CSV if needed.
+        3. Results appear in a table with a CSV download button.
         """
     )
