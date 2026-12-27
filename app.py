@@ -378,8 +378,7 @@ def main() -> None:
 
     all_matches.sort(key=lambda m: (m.timeframe, m.candles_ago, -m.score))
 
-    log(f"
-Total matches found: {len(all_matches)}")
+    log(f"\nTotal matches found: {len(all_matches)}")
     for m in all_matches[:100]:
         log(
             f"[{m.timeframe}] {m.symbol:<14} | ago={m.candles_ago:<3} | "
@@ -398,8 +397,7 @@ Total matches found: {len(all_matches)}")
                 writer.writerow(
                     [m.timeframe, m.symbol, m.candles_ago, m.window_start, m.window_end, m.c4_close, m.c5_shape, m.score]
                 )
-        log(f"
-Saved all matches to {out_file}")
+        log(f"\nSaved all matches to {out_file}")
 
 
 if __name__ == "__main__":
