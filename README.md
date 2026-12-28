@@ -1,10 +1,27 @@
-# Binance 6-Candle Pattern Scanner (Streamlit)
+# Binance S/R Breakout Scanner
 
-Sequential Streamlit scanner for Binance Spot and USD-M Futures pairs with automatic endpoint fallback to avoid HTTP 451 blocks.
+Scans Binance spot pairs on H4, D1 and D3 for this pattern, all at one price level (default ±3%):
 
-## Run
+1. **Support:** 1-5 candle wicks hold the level.
+2. **Breakdown:** a candle closes below it (price enters the box).
+3. **Resistance:** wicks reach the level but fail to close above, at least twice,
+   separated by a minimum gap (default 6 candles) and a pullback.
+4. **Breakout:** after another pullback, a candle closes above the level.
 
-```bash
-pip install -r requirements.txt
-streamlit run app.py
-```
+## Run locally
+
+    pip install -r requirements.txt
+    streamlit run app.py
+
+## Deploy
+
+1. Push `app.py`, `requirements.txt` and `README.md` to a GitHub repo.
+2. On https://share.streamlit.io create a new app, pick the repo and set the main file to `app.py`.
+
+## Notes
+
+- Uses Binance's public market-data endpoint, so no API key is needed.
+- Only closed candles are used. Spot pairs only.
+- Scanning all pairs takes a few minutes. Select USDT for a faster scan.
+- Some pairs have too little D3 history to match.
+- Educational tool, not financial advice.
