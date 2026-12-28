@@ -2,6 +2,7 @@
 
 Scans Binance spot USDT pairs on H4, D1 and D3 for this pattern, all at one price level (default ±3%):
 
+0. **Initial wave:** price starts at least 10% below the level and breaks up through it.
 1. **Support:** 1-5 candle wicks hold the level.
 2. **Breakdown:** a candle closes below it (price enters the box).
 3. **Resistance:** wicks reach the level but fail to close above, at least twice by default,
