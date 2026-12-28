@@ -1,319 +1,479 @@
-"""Binance spot USDT-pair scanner: Support -> Breakdown -> 2+ Rejections -> Breakout (same level)."""
-import threading
+from __future__ import annotations
+
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Dict, List, Optional, Tuple
 
+import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import requests
 import streamlit as st
 
-# Public market-data host: no API key needed
-BASE = "https://data-api.binance.vision/api/v3"
-TIMEFRAMES = {"H4": "4h", "D1": "1d", "D3": "3d"}
+BINANCE_BASE_URL = "https://api.binance.com"
+INTERVAL_MS = {
+    "1h": 60 * 60 * 1000,
+    "4h": 4 * 60 * 60 * 1000,
+    "8h": 8 * 60 * 60 * 1000,
+}
 
-# =====================================================================
-# SEARCH SETTINGS (defaults; each can also be changed in the sidebar)
-# =====================================================================
-
-# TOLERANCE: how close (in %) a wick must be to the level to count as a touch.
-#   Higher -> wider zone, looser touches. It also demands a deeper pullback
-#             (close this far below the level) between rejections.
-#   Lower  -> only precise touches; pullbacks can be shallower.
-TOLERANCE_PCT = 3.0
-
-# CLOSE BUFFER: how far (in %) a candle must CLOSE beyond the level.
-#   Higher -> only strong breakouts (and clearer breakdowns); usually fewer,
-#             later signals.
-#   Lower  -> earlier signals, but more false breakouts. 0 = any close beyond.
-CLOSE_BUFFER_PCT = 0.5
-
-# REJECTION GAP: minimum candles between two counted rejections.
-#   Higher -> rejections must be well separated; fewer matches.
-#   Lower  -> nearby wicks can count as separate rejections; more matches.
-MIN_GAP = 6
-
-# MIN REJECTIONS: failed attempts at the level needed before the breakout.
-#   2 = your chart. 1 -> many more, weaker matches. 3+ -> rare matches.
-MIN_REJECTIONS = 2
-
-# BOX LENGTHS (in candles)
-#   BOX1_MIN: rally from the wave low to the first close above the level.
-#   BOX2_MIN / BOX2_MAX: time spent above the level before the breakdown.
-#   BOX3_MIN: time spent below the level before the final breakout.
-#   Raising a minimum -> bigger, cleaner structures; fewer matches.
-#   Raising BOX2_MAX  -> allows a longer stay above; more matches.
-BOX1_MIN = 10
-BOX2_MIN = 5
-BOX2_MAX = 60
-BOX3_MIN = 15
-
-# CANDLE WINDOW: (newest, oldest) candles ago to search; 0 = latest closed.
-#   Wider -> can find longer patterns. Narrower -> only compact, recent ones.
-WINDOW = (0, 180)
-
-# MAX BREAKOUT AGE: hide breakouts older than this many candles.
-#   Lower (e.g. 3) -> fresh signals only. Higher -> includes old ones.
-MAX_AGE = 180
-
-# WAVE DEPTH: how far (in %) below the level the initial wave must start.
-#   Higher -> only strong rallies from well below; fewer matches.
-#   Lower  -> accepts small waves; more matches.
-WAVE_DEPTH_PCT = 10.0
-
-# WAVE LOOKBACK: how many candles before the upward cross to search for
-# the wave's low.
-#   Higher -> accepts slow, long rallies. Lower -> only fast rallies.
-WAVE_LOOKBACK = 60
-
-# SUPPORT-TO-BREAKDOWN GAP: minimum candles BETWEEN the first support
-# rejection candle and the candle that closes down into the box.
-#   Higher -> price must hold above support longer; fewer matches.
-#   Lower  -> accepts a quick breakdown; more matches.
-SUPPORT_GAP = 2
-
-# BOX FLOOR (always on): from the breakdown to the breakout, no wick may go
-# below the low where the initial wave started.
-
-_lock = threading.Lock()
-_next_slot = 0.0
+# Internal auto-detection bounds (no user candle-count input required)
+AUTO_CONS_1_MIN = 1
+AUTO_CONS_1_MAX = 20
+AUTO_CONS_2_MIN = 1
+AUTO_CONS_2_MAX = 15
 
 
-def api_get(path, params=None):
-    """Rate-limited GET with retry."""
-    global _next_slot
-    for attempt in range(3):
-        with _lock:
-            wait = max(0.0, _next_slot - time.time())
-            _next_slot = time.time() + wait + 0.025
-        time.sleep(wait)
-        r = requests.get(f"{BASE}/{path}", params=params, timeout=15)
-        if r.status_code == 418:
-            raise RuntimeError("Binance temporarily banned this IP. Try later.")
-        if r.status_code == 429:
-            time.sleep(int(r.headers.get("Retry-After", 10)))
+@dataclass
+class PatternMatch:
+    symbol: str
+    timeframe: str
+    c1_idx: int
+    c2_idx: int
+    c3_idx: int
+    c1_time: pd.Timestamp
+    c2_time: pd.Timestamp
+    breakout_time: pd.Timestamp
+    c1_body_low: float
+    c1_body_high: float
+    c2_close: float
+    c3_close: float
+    cons1_len: int
+    cons2_len: int
+    dipped_below_c1: bool
+    breakout_pct: float
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def get_binance_usdt_spot_symbols(quote_volume_floor: float = 0.0) -> List[str]:
+    """Fetch active Binance Spot USDT trading pairs, optionally sorted/filtered by 24h volume."""
+    info_resp = requests.get(f"{BINANCE_BASE_URL}/api/v3/exchangeInfo", timeout=20)
+    info_resp.raise_for_status()
+    symbols_info = info_resp.json().get("symbols", [])
+
+    spot_usdt = {
+        s["symbol"]
+        for s in symbols_info
+        if s.get("status") == "TRADING"
+        and s.get("isSpotTradingAllowed", True)
+        and s.get("quoteAsset") == "USDT"
+        and not any(s["symbol"].endswith(suffix) for suffix in ("UPUSDT", "DOWNUSDT", "BULLUSDT", "BEARUSDT"))
+    }
+
+    if quote_volume_floor <= 0:
+        return sorted(spot_usdt)
+
+    ticker_resp = requests.get(f"{BINANCE_BASE_URL}/api/v3/ticker/24hr", timeout=20)
+    ticker_resp.raise_for_status()
+    tickers = ticker_resp.json()
+
+    ranked: List[Tuple[str, float]] = []
+    for t in tickers:
+        sym = t.get("symbol")
+        if sym in spot_usdt:
+            qv = float(t.get("quoteVolume", 0.0))
+            if qv >= quote_volume_floor:
+                ranked.append((sym, qv))
+
+    ranked.sort(key=lambda x: x[1], reverse=True)
+    return [sym for sym, _ in ranked]
+
+
+def fetch_klines_180d(
+    symbol: str,
+    interval: str,
+    days: int = 180,
+    session: Optional[requests.Session] = None,
+) -> pd.DataFrame:
+    """Fetch paginated Binance Spot klines for the past `days` days."""
+    interval_ms = INTERVAL_MS[interval]
+    end_dt = datetime.now(timezone.utc)
+    start_dt = end_dt - timedelta(days=days)
+
+    start_ms = int(start_dt.timestamp() * 1000)
+    end_ms = int(end_dt.timestamp() * 1000)
+
+    http = session or requests.Session()
+    rows: List[list] = []
+    cursor = start_ms
+
+    while cursor < end_ms:
+        params = {
+            "symbol": symbol,
+            "interval": interval,
+            "startTime": cursor,
+            "endTime": end_ms,
+            "limit": 1000,
+        }
+        resp = http.get(f"{BINANCE_BASE_URL}/api/v3/klines", params=params, timeout=20)
+        if resp.status_code == 429:
+            time.sleep(1.5)
             continue
-        r.raise_for_status()
-        return r.json()
-    raise RuntimeError("Rate limit: retries exhausted")
+        resp.raise_for_status()
+        batch = resp.json()
+        if not batch:
+            break
+
+        rows.extend(batch)
+        last_open_time = int(batch[-1][0])
+        next_cursor = last_open_time + interval_ms
+        if next_cursor <= cursor:
+            break
+        cursor = next_cursor
+
+        if len(batch) < 1000:
+            break
+
+    if not rows:
+        return pd.DataFrame()
+
+    df = pd.DataFrame(
+        rows,
+        columns=[
+            "open_time",
+            "open",
+            "high",
+            "low",
+            "close",
+            "volume",
+            "close_time",
+            "quote_volume",
+            "trades",
+            "taker_buy_base",
+            "taker_buy_quote",
+            "ignore",
+        ],
+    )
+    df["open_time"] = pd.to_datetime(df["open_time"], unit="ms", utc=True)
+    for col in ("open", "high", "low", "close", "volume", "quote_volume"):
+        df[col] = df[col].astype(float)
+
+    df = df.drop_duplicates(subset=["open_time"]).sort_values("open_time").reset_index(drop=True)
+    return df
 
 
-@st.cache_data(ttl=3600)
-def get_pairs():
-    info = api_get("exchangeInfo")
-    return [s["symbol"] for s in info["symbols"]
-            if s["quoteAsset"] == "USDT" and s["status"] == "TRADING"
-            and s["isSpotTradingAllowed"]]
+def _is_strong_bullish(
+    row: pd.Series,
+    median_body: float,
+    body_mult: float,
+    max_wick_to_body: float,
+) -> bool:
+    open_p, high_p, low_p, close_p = row["open"], row["high"], row["low"], row["close"]
+    if close_p <= open_p:
+        return False
+    body = close_p - open_p
+    if body <= 0 or body < median_body * body_mult:
+        return False
+    upper_wick = high_p - close_p
+    lower_wick = open_p - low_p
+    return (upper_wick + lower_wick) <= body * max_wick_to_body
 
 
-def get_candles(symbol, interval, newest, oldest):
-    """Closed candles from `oldest` to `newest` candles ago (0 = latest closed)."""
-    raw = api_get("klines", {"symbol": symbol, "interval": interval, "limit": oldest + 2})
-    now_ms = time.time() * 1000
-    rows = [k for k in raw if k[6] < now_ms]  # drop the still-forming candle
-    rows = rows[max(0, len(rows) - oldest - 1): max(0, len(rows) - newest)]
-    df = pd.DataFrame([k[:5] for k in rows], columns=["time", "open", "high", "low", "close"])
-    df["time"] = pd.to_datetime(df["time"], unit="ms")
-    return df.astype({c: float for c in ["open", "high", "low", "close"]})
-
-
-def detect(df, c):
-    """Return the best 3-box pattern in df, or None. c = settings dict."""
-    high, low, close = df.high.tolist(), df.low.tolist(), df.close.tolist()
-    n, tol, buf = len(df), c["tol"], c["buf"]
+def detect_three_impulse_boxes(
+    df: pd.DataFrame,
+    symbol: str,
+    timeframe: str,
+    c1_body_mult: float = 2.0,
+    c2_body_mult: float = 1.5,
+    c3_body_mult: float = 1.8,
+    max_wick_to_body: float = 0.45,
+    allow_dip_below_c1: bool = True,
+) -> List[PatternMatch]:
+    """
+    Detect all occurrences of the Three Bullish Impulse Boxes pattern without
+    requiring manual user inputs for consolidation candle counts.
+    """
+    n = len(df)
     if n < 30:
-        return None
+        return []
 
-    levels = set()  # candidate levels: swing highs and swing lows
-    for i in range(2, n - 2):
-        if high[i] == max(high[i - 2:i + 3]):
-            levels.add(high[i])
-        if low[i] == min(low[i - 2:i + 3]):
-            levels.add(low[i])
+    bodies = (df["close"] - df["open"]).abs()
+    rolling_median_body = bodies.rolling(window=20, min_periods=10).median().shift(1)
 
-    best, best_key = None, None
-    for level in levels:
-        floor, ceiling = level * (1 - buf), level * (1 + buf)
-        for b in range(1, n):  # b = breakdown (end of box 2)
-            if not (close[b - 1] >= floor and close[b] < floor):
-                continue
+    matches: List[PatternMatch] = []
+    min_gap_after_c3 = 0
 
-            # BOX 2: closes held above the level
-            u = b - 1
-            while u > 0 and close[u - 1] >= floor:
-                u -= 1
-            if u == 0 or not c["box2_min"] <= b - u <= c["box2_max"]:
-                continue
-            if max(close[u:b]) <= ceiling:
-                continue
-            support = [i for i in range(u + 1, b) if abs(low[i] - level) <= level * tol]
-            if not support or b - support[0] - 1 < c["support_gap"]:
-                continue
+    for i in range(15, n - 4):
+        if i < min_gap_after_c3:
+            continue
 
-            # BOX 1: rally starting deep below the level
-            start = u - 1
-            while start > 0 and u - start < c["wave_lookback"] and close[start - 1] <= ceiling:
-                start -= 1
-            origin = min(range(start, u), key=low.__getitem__)
-            if low[origin] > level * (1 - c["depth"]) or u - origin < c["box1_min"]:
-                continue
-            if low[b] < low[origin]:
+        med_1 = rolling_median_body.iloc[i]
+        if pd.isna(med_1) or med_1 <= 0:
+            continue
+
+        c1 = df.iloc[i]
+        if not _is_strong_bullish(c1, med_1, c1_body_mult, max_wick_to_body):
+            continue
+
+        c1_low_body = c1["open"]
+        c1_high_body = c1["close"]
+        c1_range_low = c1["low"]
+
+        found_for_c1 = False
+
+        # Auto-detect Consolidation 1 length (variable candles)
+        for gap1 in range(AUTO_CONS_1_MIN, AUTO_CONS_1_MAX + 1):
+            j = i + 1 + gap1
+            if j >= n - 2:
+                break
+
+            med_2 = rolling_median_body.iloc[j]
+            if pd.isna(med_2) or med_2 <= 0:
                 continue
 
-            # BOX 3: rejections below the level, then breakout
-            rejections, pulled_back = [], False
-            for i in range(b + 1, n):
-                if low[i] < low[origin]:  # fell below the wave start
+            c2 = df.iloc[j]
+            if not _is_strong_bullish(c2, med_2, c2_body_mult, max_wick_to_body * 1.35):
+                continue
+
+            # C2 must close inside C1's body and strictly below C1's upper body
+            if not (c1_low_body <= c2["close"] < c1_high_body):
+                continue
+
+            cons1_slice = df.iloc[i + 1 : j]
+            min_cons1_low = float(cons1_slice["low"].min()) if not cons1_slice.empty else c2["low"]
+            dipped_below_c1 = min(min_cons1_low, float(c2["low"])) < c1_range_low
+
+            if not allow_dip_below_c1 and dipped_below_c1:
+                continue
+
+            # Auto-detect Consolidation 2 length (variable candles)
+            for gap2 in range(AUTO_CONS_2_MIN, AUTO_CONS_2_MAX + 1):
+                k = j + 1 + gap2
+                if k >= n:
                     break
-                if close[i] > ceiling:
-                    if (len(rejections) >= c["min_rej"] and pulled_back
-                            and i - b >= c["box3_min"]):
-                        errors = [abs(low[j] - level) for j in support] + \
-                                 [abs(high[j] - level) for j in rejections]
-                        key = (i, len(rejections), -sum(errors) / len(errors) / level)
-                        if best_key is None or key > best_key:
-                            best_key = key
-                            best = {"level": level, "origin": origin, "cross": u,
-                                    "support": support, "breakdown": b,
-                                    "rejections": rejections[:], "breakout": i}
+
+                med_3 = rolling_median_body.iloc[k]
+                if pd.isna(med_3) or med_3 <= 0:
+                    continue
+
+                c3 = df.iloc[k]
+                if not _is_strong_bullish(c3, med_3, c3_body_mult, max_wick_to_body * 1.35):
+                    continue
+
+                # Breakout: C3 closes above C1's upper body
+                if c3["close"] > c1_high_body:
+                    breakout_pct = ((c3["close"] - c1_high_body) / c1_high_body) * 100.0
+                    matches.append(
+                        PatternMatch(
+                            symbol=symbol,
+                            timeframe=timeframe,
+                            c1_idx=i,
+                            c2_idx=j,
+                            c3_idx=k,
+                            c1_time=c1["open_time"],
+                            c2_time=c2["open_time"],
+                            breakout_time=c3["open_time"],
+                            c1_body_low=float(c1_low_body),
+                            c1_body_high=float(c1_high_body),
+                            c2_close=float(c2["close"]),
+                            c3_close=float(c3["close"]),
+                            cons1_len=gap1,
+                            cons2_len=gap2,
+                            dipped_below_c1=bool(dipped_below_c1),
+                            breakout_pct=float(breakout_pct),
+                        )
+                    )
+                    min_gap_after_c3 = k + 1
+                    found_for_c1 = True
                     break
-                if i - b >= 3 and abs(high[i] - level) <= level * tol:
-                    if pulled_back and (not rejections or i - rejections[-1] >= c["gap"]):
-                        rejections.append(i)
-                        pulled_back = False
-                if close[i] < level * (1 - tol):
-                    pulled_back = True
-    return best
+
+            if found_for_c1:
+                break
+
+    return matches
 
 
-def scan_one(symbol, tf, cfg):
-    df = get_candles(symbol, TIMEFRAMES[tf], *cfg["window"])
-    p = detect(df, cfg)
-    if not p:
-        return None
-    # Age is counted from the latest closed candle
-    age = len(df) - 1 - p["breakout"] + cfg["window"][0]
-    if age > cfg["max_age"]:
-        return None
-    return {"Pair": symbol, "TF": tf, "Level": p["level"],
-            "Breakout (candles ago)": age,
-            "Breakout time (UTC)": df.time[p["breakout"]],
-            "Wave start (UTC)": df.time[p["origin"]],
-            "Box1 candles": p["cross"] - p["origin"],
-            "Box2 candles": p["breakdown"] - p["cross"],
-            "Box3 candles": p["breakout"] - p["breakdown"],
-            "Support touches": len(p["support"]),
-            "Rejections": len(p["rejections"]),
-            "Last close": df.close.iloc[-1],
-            "Holding above": bool(df.close.iloc[-1] > p["level"]),
-            "_df": df, "_p": p}
+def plot_pattern_chart(df: pd.DataFrame, match: PatternMatch) -> go.Figure:
+    start_idx = max(0, match.c1_idx - 15)
+    end_idx = min(len(df), match.c3_idx + 16)
+    sub = df.iloc[start_idx:end_idx].copy()
+
+    fig = go.Figure(
+        data=[
+            go.Candlestick(
+                x=sub["open_time"],
+                open=sub["open"],
+                high=sub["high"],
+                low=sub["low"],
+                close=sub["close"],
+                name=f"{match.symbol} ({match.timeframe})",
+            )
+        ]
+    )
+
+    # Box 1: C1 body range through C2
+    fig.add_shape(
+        type="rect",
+        x0=df.iloc[match.c1_idx]["open_time"],
+        x1=df.iloc[match.c2_idx]["open_time"],
+        y0=match.c1_body_low,
+        y1=match.c1_body_high,
+        fillcolor="rgba(16, 185, 129, 0.16)",
+        line=dict(color="rgba(16, 185, 129, 0.85)", width=1.5),
+    )
+
+    # Box 2: Retest / C2 to C3 breakout zone
+    c2_low = float(df.iloc[match.c1_idx : match.c3_idx + 1]["low"].min())
+    fig.add_shape(
+        type="rect",
+        x0=df.iloc[match.c2_idx]["open_time"],
+        x1=df.iloc[match.c3_idx]["open_time"],
+        y0=c2_low,
+        y1=match.c3_close,
+        fillcolor="rgba(59, 130, 246, 0.12)",
+        line=dict(color="rgba(59, 130, 246, 0.80)", width=1.5),
+    )
+
+    fig.add_hline(
+        y=match.c1_body_high,
+        line_dash="dash",
+        line_color="#10b981",
+        annotation_text="C1 Upper Body (Breakout Level)",
+        annotation_position="top left",
+    )
+
+    fig.update_layout(
+        title=f"{match.symbol} — {match.timeframe} | Breakout +{match.breakout_pct:.2f}%",
+        xaxis_rangeslider_visible=False,
+        height=520,
+        template="plotly_dark",
+    )
+    return fig
 
 
-def plot(row):
-    df, p = row["_df"], row["_p"]
-    level = p["level"]
-    fig = go.Figure(go.Candlestick(x=df.time, open=df.open, high=df.high,
-                                   low=df.low, close=df.close, name=row["Pair"]))
-    origin, u, b, end = p["origin"], p["cross"], p["breakdown"], p["breakout"]
-    for name, a, z, y0, y1 in [
-        ("Box 1", origin, u, df.low[origin], level),
-        ("Box 2", u, b, level, df.high[u:b].max()),
-        ("Box 3", b, end, df.low[b:end + 1].min(), level),
-    ]:
-        fig.add_shape(type="rect", x0=df.time[a], x1=df.time[z], y0=y0, y1=y1,
-                      fillcolor="rgba(60,180,100,0.12)", line=dict(color="gray"))
-        fig.add_annotation(x=df.time[a], y=y1, text=name, showarrow=False,
-                           xanchor="left", yanchor="bottom")
-    fig.add_hline(y=level, line_color="orange")
-    for name, idx, col, symbol, color in [
-        ("Wave start", [origin], "low", "circle", "purple"),
-        ("Support", p["support"], "low", "triangle-up", "green"),
-        ("Rejection", p["rejections"], "high", "triangle-down", "red"),
-        ("Breakout", [p["breakout"]], "close", "star", "blue"),
-    ]:
-        fig.add_scatter(x=df.time.iloc[idx], y=df[col].iloc[idx], mode="markers",
-                        name=name, marker=dict(symbol=symbol, size=12, color=color))
-    fig.update_layout(height=550, xaxis_rangeslider_visible=False,
-                      margin=dict(l=5, r=5, t=30, b=5),
-                      title=f"{row['Pair']} {row['TF']}")
-    st.plotly_chart(fig, use_container_width=True)
-
-
-def main():
-    st.set_page_config(page_title="S/R Breakout Scanner", layout="wide")
-    st.title("Support → Resistance → Breakout Scanner")
-
-    try:
-        pairs = get_pairs()
-    except Exception as e:
-        st.error(f"Could not reach Binance: {e}")
-        return
+def main() -> None:
+    st.set_page_config(
+        page_title="Binance Spot USDT — 3 Bullish Impulse Boxes Screener",
+        layout="wide",
+    )
+    st.title("Binance Spot USDT — Three Bullish Impulse Boxes Screener")
+    st.caption(
+        "Scans 1h, 4h, and 8h candles over the past 180 days with auto-detected consolidation lengths "
+        "and C3 breakouts closing above C1's upper body."
+    )
 
     with st.sidebar:
-        tfs = st.multiselect("Timeframes", list(TIMEFRAMES), default=list(TIMEFRAMES))
-        window = st.slider("Candle window (0 = latest closed)", 0, 180, WINDOW)
-        max_age = st.slider("Breakout at most N candles ago", 0, 180, MAX_AGE,
-                            help="Lower = fresher signals only")
-        tol = st.slider("Level tolerance %", 0.5, 5.0, TOLERANCE_PCT, 0.5,
-                        help="Higher = looser touches, deeper pullbacks needed") / 100
-        buf = st.slider("Close beyond level needed %", 0.0, 2.0, CLOSE_BUFFER_PCT, 0.1,
-                        help="Higher = stronger, usually later breakouts") / 100
-        gap = st.slider("Min candles between rejections", 3, 20, MIN_GAP,
-                        help="Higher = fewer matches")
-        min_rej = st.slider("Min rejections", 1, 4, MIN_REJECTIONS,
-                            help="Higher = stricter, fewer matches")
-        box1_min = st.slider("Box 1 min candles", 3, 60, BOX1_MIN)
-        box2_min, box2_max = st.slider("Box 2 length (min, max)", 2, 100,
-                                       (BOX2_MIN, BOX2_MAX))
-        box3_min = st.slider("Box 3 min candles", 5, 120, BOX3_MIN)
-        depth = st.slider("Initial wave depth below level %", 2.0, 50.0, WAVE_DEPTH_PCT, 1.0,
-                          help="Higher = only deep starting waves") / 100
-        wave_lookback = st.slider("Initial wave lookback (candles)", 5, 120, WAVE_LOOKBACK,
-                                  help="Higher = allows slower rallies")
-        support_gap = st.slider("Min candles between support and breakdown", 0, 10,
-                                SUPPORT_GAP, help="Higher = fewer matches")
-        run = st.button("Scan", type="primary")
+        st.header("Scan Settings")
+        timeframes = st.multiselect("Timeframes", ["1h", "4h", "8h"], default=["4h", "8h", "1h"])
+        lookback_days = st.slider("Lookback (Days)", min_value=30, max_value=180, value=180, step=15)
+        min_quote_vol = st.number_input("Min 24h Quote Volume (USDT)", min_value=0.0, value=5_000_000.0, step=1_000_000.0)
+        max_symbols = st.slider("Max Pairs to Scan (Speed Control)", min_value=10, max_value=400, value=80, step=10)
+        workers = st.slider("Concurrent Workers", min_value=2, max_value=16, value=8)
 
-    if run:
-        cfg = dict(window=window, max_age=max_age, tol=tol, buf=buf, gap=gap,
-                   min_rej=min_rej, box1_min=box1_min, box2_min=box2_min,
-                   box2_max=box2_max, box3_min=box3_min,
-                   depth=depth, wave_lookback=wave_lookback,
-                   support_gap=support_gap)
-        results, failed = [], 0
-        bar = st.progress(0.0, text="Scanning...")
-        with ThreadPoolExecutor(max_workers=8) as pool:
-            jobs = [pool.submit(scan_one, s, tf, cfg) for s in pairs for tf in tfs]
-            for done, job in enumerate(as_completed(jobs), 1):
+        st.divider()
+        st.header("Pattern Thresholds")
+        allow_dip_below_c1 = st.checkbox("Allow C2/Consolidation Dip Below C1 Range", value=True)
+        c1_body_mult = st.slider("C1 Body vs Median Mult", 1.2, 4.0, 2.0, 0.1)
+        c2_body_mult = st.slider("C2 Body vs Median Mult", 1.0, 3.5, 1.5, 0.1)
+        c3_body_mult = st.slider("C3 Body vs Median Mult", 1.2, 4.0, 1.8, 0.1)
+        max_wick_to_body = st.slider("C1 Max (Upper+Lower Wick) / Body", 0.1, 1.2, 0.45, 0.05)
+
+        run_scan = st.button("Run Screener", type="primary", use_container_width=True)
+
+    if not timeframes:
+        st.warning("Select at least one timeframe (1h, 4h, or 8h).")
+        return
+
+    if "scan_results" not in st.session_state:
+        st.session_state["scan_results"] = []
+        st.session_state["klines_cache"] = {}
+
+    if run_scan:
+        with st.spinner("Loading Binance Spot USDT pairs..."):
+            symbols = get_binance_usdt_spot_symbols(quote_volume_floor=min_quote_vol)[:max_symbols]
+
+        tasks = [(sym, tf) for sym in symbols for tf in timeframes]
+        total_tasks = len(tasks)
+        progress = st.progress(0.0, text=f"Scanning 0/{total_tasks} symbol-timeframe pairs...")
+
+        all_matches: List[PatternMatch] = []
+        klines_cache: Dict[Tuple[str, str], pd.DataFrame] = {}
+        completed = 0
+
+        def _worker(sym: str, tf: str) -> Tuple[str, str, pd.DataFrame, List[PatternMatch]]:
+            sess = requests.Session()
+            df = fetch_klines_180d(sym, tf, days=lookback_days, session=sess)
+            if df.empty:
+                return sym, tf, df, []
+            found = detect_three_impulse_boxes(
+                df=df,
+                symbol=sym,
+                timeframe=tf,
+                c1_body_mult=c1_body_mult,
+                c2_body_mult=c2_body_mult,
+                c3_body_mult=c3_body_mult,
+                max_wick_to_body=max_wick_to_body,
+                allow_dip_below_c1=allow_dip_below_c1,
+            )
+            return sym, tf, df, found
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(_worker, sym, tf) for sym, tf in tasks]
+            for fut in as_completed(futures):
+                completed += 1
                 try:
-                    res = job.result()
-                    if res:
-                        results.append(res)
+                    sym, tf, df, found = fut.result()
+                    if found:
+                        klines_cache[(sym, tf)] = df
+                        all_matches.extend(found)
                 except Exception:
-                    failed += 1
-                if done % 20 == 0 or done == len(jobs):
-                    bar.progress(done / len(jobs), text=f"{done}/{len(jobs)}")
-        st.session_state.results = sorted(results, key=lambda r: r["Breakout (candles ago)"])
-        st.session_state.failed = failed
+                    pass
+                progress.progress(
+                    completed / max(total_tasks, 1),
+                    text=f"Scanning {completed}/{total_tasks} pairs | Matches: {len(all_matches)}",
+                )
 
-    if "results" not in st.session_state:
-        st.info("Choose settings in the sidebar, then press Scan.")
+        all_matches.sort(key=lambda m: m.breakout_time, reverse=True)
+        st.session_state["scan_results"] = all_matches
+        st.session_state["klines_cache"] = klines_cache
+
+    matches: List[PatternMatch] = st.session_state["scan_results"]
+    klines_cache: Dict[Tuple[str, str], pd.DataFrame] = st.session_state["klines_cache"]
+
+    if not matches:
+        st.info("No matches yet. Adjust thresholds or click **Run Screener**.")
         return
 
-    results = st.session_state.results
-    if st.session_state.failed:
-        st.warning(f"{st.session_state.failed} requests failed; results may be incomplete.")
-    if not results:
-        st.write("No matches found.")
-        return
+    rows = [
+        {
+            "Symbol": m.symbol,
+            "TF": m.timeframe,
+            "Breakout Time (UTC)": m.breakout_time.strftime("%Y-%m-%d %H:%M"),
+            "C1 Upper Body": round(m.c1_body_high, 6),
+            "C2 Close": round(m.c2_close, 6),
+            "C3 Close": round(m.c3_close, 6),
+            "Breakout %": round(m.breakout_pct, 2),
+            "Cons-1 Candles": m.cons1_len,
+            "Cons-2 Candles": m.cons2_len,
+            "Dipped Below C1": m.dipped_below_c1,
+        }
+        for m in matches
+    ]
+    results_df = pd.DataFrame(rows)
 
-    table = pd.DataFrame(results).drop(columns=["_df", "_p"])
-    st.success(f"{len(table)} matches")
-    st.dataframe(table, use_container_width=True, hide_index=True)
-    st.download_button("Download CSV", table.to_csv(index=False), "matches.csv")
-    i = st.selectbox("Chart", range(len(results)),
-                     format_func=lambda i: f"{results[i]['Pair']} · {results[i]['TF']}")
-    plot(results[i])
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Total Patterns Found", len(results_df))
+    c2.metric("Unique Pairs", results_df["Symbol"].nunique())
+    c3.metric("Avg Breakout %", f"{results_df['Breakout %'].mean():.2f}%")
+
+    st.dataframe(results_df, use_container_width=True, hide_index=True)
+
+    st.download_button(
+        label="Download Screener CSV",
+        data=results_df.to_csv(index=False).encode("utf-8"),
+        file_name="binance_usdt_3_impulse_boxes_180d.csv",
+        mime="text/csv",
+    )
+
+    st.subheader("Pattern Chart Inspector")
+    options = [f"{m.symbol} | {m.timeframe} | {m.breakout_time.strftime('%Y-%m-%d %H:%M')}" for m in matches]
+    selected_idx = st.selectbox("Select a detected pattern", range(len(options)), format_func=lambda i: options[i])
+    selected_match = matches[selected_idx]
+    df_selected = klines_cache.get((selected_match.symbol, selected_match.timeframe))
+    if df_selected is not None and not df_selected.empty:
+        st.plotly_chart(plot_pattern_chart(df_selected, selected_match), use_container_width=True)
 
 
 if __name__ == "__main__":

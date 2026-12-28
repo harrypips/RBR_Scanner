@@ -1,28 +1,24 @@
-# Binance S/R Breakout Scanner
+# Binance Spot USDT — Three Bullish Impulse Boxes Screener
 
-Scans Binance spot USDT pairs on H4, D1 and D3 for this pattern, all at one price level (default ±3%):
+A Streamlit web application for screening **Binance Spot USDT** pairs on **1h**, **4h**, and **8h** timeframes over the past **180 days** for a multi-box bullish re-accumulation breakout pattern.
 
-- **Box 1 (rally):** starts at least 10% below the level and closes up through it.
-- **Box 2 (above):** closes hold above the level, wicks test it (±3%), then a candle closes below.
-- **Box 3 (below):** at least 2 rejections from below, no wick under the Box 1 low, then a close above.
+## Pattern Rules
+1. **Candle 1 (C1):** Strong bullish impulse candle with small wicks opening the first box.
+2. **Consolidation 1:** Auto-detected variable candle window (no manual candle-count input required).
+3. **Candle 2 (C2):** Strong bullish candle that closes inside C1's body and strictly below C1's upper body (with optional toggle allowing dips below C1's range).
+4. **Consolidation 2:** Auto-detected variable candle window.
+5. **Candle 3 (C3):** Strong bullish breakout candle closing above C1's upper body.
 
-At least 2 candles separate the first support wick and the breakdown.
-
-## Run locally
-
-    pip install -r requirements.txt
-    streamlit run app.py
-
-## Deploy
-
-1. Push `app.py`, `requirements.txt` and `README.md` to a GitHub repo.
-2. On https://share.streamlit.io create a new app, pick the repo and set the main file to `app.py`.
+## Local Setup & Run
+```bash
+git clone <your-repo-url>
+cd <your-repo-folder>
+python -m venv .venv
+source .venv/bin/activate  # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+streamlit run app.py
+```
 
 ## Notes
-
-- Uses Binance's public market-data endpoint, so no API key is needed.
-- Only closed candles are used. Spot USDT pairs only.
-- Scanning every USDT pair on three timeframes can take a minute or more.
-- Settings and their effects are explained at the top of `app.py`.
-- Some pairs have too little D3 history to match.
-- Educational tool, not financial advice.
+- Scanning all Spot USDT pairs on `1h` for 180 days makes many paginated requests to Binance's public REST API; use **Min 24h Quote Volume** and **Max Pairs to Scan** to stay well within rate limits.
+- This tool is for technical research and screening only, not financial advice.
