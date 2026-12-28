@@ -12,7 +12,18 @@ import plotly.graph_objects as go
 import requests
 import streamlit as st
 
-BINANCE_BASE_URL = "https://api.binance.com"
+BINANCE_ENDPOINTS = [
+    "https://data-api.binance.vision",
+    "https://api.binance.com",
+    "https://api-gcp.binance.com",
+    "https://api.binance.us",
+]
+
+FALLBACK_USDT_SYMBOLS = [
+    "BTCUSDT", "ETHUSDT", "BNBUSDT", "SOLUSDT", "XRPUSDT",
+    "ADAUSDT", "DOGEUSDT", "AVAXUSDT", "LINKUSDT", "DOTUSDT",
+]
+
 INTERVAL_MS = {
     "1h": 60 * 60 * 1000,
     "4h": 4 * 60 * 60 * 1000,
@@ -46,12 +57,34 @@ class PatternMatch:
     breakout_pct: float
 
 
+def _request_binance_json(path: str, params: Optional[dict] = None, timeout: int = 20):
+    last_err: Optional[Exception] = None
+    for base_url in BINANCE_ENDPOINTS:
+        url = f"{base_url}{path}"
+        for _ in range(2):
+            try:
+                resp = requests.get(url, params=params, timeout=timeout)
+                if resp.status_code == 429:
+                    time.sleep(1.5)
+                    continue
+                if resp.status_code in (403, 451):
+                    last_err = requests.HTTPError(f"{resp.status_code} from {base_url}", response=resp)
+                    break
+                resp.raise_for_status()
+                return resp.json()
+            except Exception as exc:
+                last_err = exc
+                time.sleep(0.5)
+    if last_err:
+        raise last_err
+    raise RuntimeError("All Binance endpoints failed.")
+
+
 @st.cache_data(ttl=3600, show_spinner=False)
 def get_binance_usdt_spot_symbols(quote_volume_floor: float = 0.0) -> List[str]:
     """Fetch active Binance Spot USDT trading pairs, optionally sorted/filtered by 24h volume."""
-    info_resp = requests.get(f"{BINANCE_BASE_URL}/api/v3/exchangeInfo", timeout=20)
-    info_resp.raise_for_status()
-    symbols_info = info_resp.json().get("symbols", [])
+    info_json = _request_binance_json("/api/v3/exchangeInfo")
+    symbols_info = info_json.get("symbols", [])
 
     spot_usdt = {
         s["symbol"]
@@ -65,27 +98,25 @@ def get_binance_usdt_spot_symbols(quote_volume_floor: float = 0.0) -> List[str]:
     if quote_volume_floor <= 0:
         return sorted(spot_usdt)
 
-    ticker_resp = requests.get(f"{BINANCE_BASE_URL}/api/v3/ticker/24hr", timeout=20)
-    ticker_resp.raise_for_status()
-    tickers = ticker_resp.json()
-
-    ranked: List[Tuple[str, float]] = []
-    for t in tickers:
-        sym = t.get("symbol")
-        if sym in spot_usdt:
-            qv = float(t.get("quoteVolume", 0.0))
-            if qv >= quote_volume_floor:
-                ranked.append((sym, qv))
-
-    ranked.sort(key=lambda x: x[1], reverse=True)
-    return [sym for sym, _ in ranked]
+    try:
+        tickers = _request_binance_json("/api/v3/ticker/24hr")
+        ranked: List[Tuple[str, float]] = []
+        for t in tickers:
+            sym = t.get("symbol")
+            if sym in spot_usdt:
+                qv = float(t.get("quoteVolume", 0.0))
+                if qv >= quote_volume_floor:
+                    ranked.append((sym, qv))
+        ranked.sort(key=lambda x: x[1], reverse=True)
+        return [sym for sym, _ in ranked] if ranked else sorted(spot_usdt)
+    except Exception:
+        return sorted(spot_usdt)
 
 
 def fetch_klines_180d(
     symbol: str,
     interval: str,
     days: int = 180,
-    session: Optional[requests.Session] = None,
 ) -> pd.DataFrame:
     """Fetch paginated Binance Spot klines for the past `days` days."""
     interval_ms = INTERVAL_MS[interval]
@@ -95,7 +126,6 @@ def fetch_klines_180d(
     start_ms = int(start_dt.timestamp() * 1000)
     end_ms = int(end_dt.timestamp() * 1000)
 
-    http = session or requests.Session()
     rows: List[list] = []
     cursor = start_ms
 
@@ -107,12 +137,7 @@ def fetch_klines_180d(
             "endTime": end_ms,
             "limit": 1000,
         }
-        resp = http.get(f"{BINANCE_BASE_URL}/api/v3/klines", params=params, timeout=20)
-        if resp.status_code == 429:
-            time.sleep(1.5)
-            continue
-        resp.raise_for_status()
-        batch = resp.json()
+        batch = _request_binance_json("/api/v3/klines", params=params)
         if not batch:
             break
 
@@ -382,7 +407,14 @@ def main() -> None:
 
     if run_scan:
         with st.spinner("Loading Binance Spot USDT pairs..."):
-            symbols = get_binance_usdt_spot_symbols(quote_volume_floor=min_quote_vol)[:max_symbols]
+            try:
+                symbols = get_binance_usdt_spot_symbols(quote_volume_floor=min_quote_vol)[:max_symbols]
+            except Exception as exc:
+                st.error(
+                    f"Unable to fetch the full symbol list from Binance ({exc}). "
+                    "Falling back to top liquid USDT pairs."
+                )
+                symbols = FALLBACK_USDT_SYMBOLS[:max_symbols]
 
         tasks = [(sym, tf) for sym in symbols for tf in timeframes]
         total_tasks = len(tasks)
@@ -393,8 +425,7 @@ def main() -> None:
         completed = 0
 
         def _worker(sym: str, tf: str) -> Tuple[str, str, pd.DataFrame, List[PatternMatch]]:
-            sess = requests.Session()
-            df = fetch_klines_180d(sym, tf, days=lookback_days, session=sess)
+            df = fetch_klines_180d(sym, tf, days=lookback_days)
             if df.empty:
                 return sym, tf, df, []
             found = detect_three_impulse_boxes(

@@ -9,6 +9,15 @@ A Streamlit web application for screening **Binance Spot USDT** pairs on **1h**,
 4. **Consolidation 2:** Auto-detected variable candle window.
 5. **Candle 3 (C3):** Strong bullish breakout candle closing above C1's upper body.
 
+## Cloud / Endpoint Resilience
+To avoid HTTP `451`/`403` errors on Streamlit Community Cloud, requests automatically fall back across:
+- `https://data-api.binance.vision`
+- `https://api.binance.com`
+- `https://api-gcp.binance.com`
+- `https://api.binance.us`
+
+If `exchangeInfo` fails across all endpoints, the screener falls back to a built-in list of major USDT pairs instead of crashing.
+
 ## Local Setup & Run
 ```bash
 git clone <your-repo-url>
