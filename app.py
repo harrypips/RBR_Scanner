@@ -1,4 +1,4 @@
-"""Binance spot scanner: Support -> Breakdown -> 2+ Rejections -> Breakout (same level)."""
+"""Binance spot USDT-pair scanner: Support -> Breakdown -> 2+ Rejections -> Breakout (same level)."""
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -11,6 +11,43 @@ import streamlit as st
 # Public market-data host: no API key needed
 BASE = "https://data-api.binance.vision/api/v3"
 TIMEFRAMES = {"H4": "4h", "D1": "1d", "D3": "3d"}
+
+# =====================================================================
+# SEARCH SETTINGS (defaults; each can also be changed in the sidebar)
+# =====================================================================
+
+# TOLERANCE: how close (in %) a wick must be to the level to count as a touch.
+#   Higher -> wider zone, looser touches. It also demands a deeper pullback
+#             (close this far below the level) between rejections.
+#   Lower  -> only precise touches; pullbacks can be shallower.
+TOLERANCE_PCT = 3.0
+
+# CLOSE BUFFER: how far (in %) a candle must CLOSE beyond the level.
+#   Higher -> only strong breakouts (and clearer breakdowns); usually fewer,
+#             later signals.
+#   Lower  -> earlier signals, but more false breakouts. 0 = any close beyond.
+CLOSE_BUFFER_PCT = 0.5
+
+# REJECTION GAP: minimum candles between two counted rejections.
+#   Higher -> rejections must be well separated; fewer matches.
+#   Lower  -> nearby wicks can count as separate rejections; more matches.
+MIN_GAP = 6
+
+# MIN REJECTIONS: failed attempts at the level needed before the breakout.
+#   2 = your chart. 1 -> many more, weaker matches. 3+ -> rare matches.
+MIN_REJECTIONS = 2
+
+# MAX SUPPORT WICKS: most support touches allowed just before the breakdown.
+#   Higher -> accepts longer support areas. Lower -> only brief ones.
+MAX_SUPPORT = 5
+
+# CANDLE WINDOW: (newest, oldest) candles ago to search; 0 = latest closed.
+#   Wider -> can find longer patterns. Narrower -> only compact, recent ones.
+WINDOW = (0, 180)
+
+# MAX BREAKOUT AGE: hide breakouts older than this many candles.
+#   Lower (e.g. 3) -> fresh signals only. Higher -> includes old ones.
+MAX_AGE = 180
 
 _lock = threading.Lock()
 _next_slot = 0.0
@@ -38,8 +75,9 @@ def api_get(path, params=None):
 @st.cache_data(ttl=3600)
 def get_pairs():
     info = api_get("exchangeInfo")
-    return {s["symbol"]: s["quoteAsset"] for s in info["symbols"]
-            if s["status"] == "TRADING" and s["isSpotTradingAllowed"]}
+    return [s["symbol"] for s in info["symbols"]
+            if s["quoteAsset"] == "USDT" and s["status"] == "TRADING"
+            and s["isSpotTradingAllowed"]]
 
 
 def get_candles(symbol, interval, newest, oldest):
@@ -53,7 +91,7 @@ def get_candles(symbol, interval, newest, oldest):
     return df.astype({c: float for c in ["open", "high", "low", "close"]})
 
 
-def detect(df, tol, buf, min_gap):
+def detect(df, tol, buf, min_gap, min_rej, max_support):
     """Return the best pattern in df, or None."""
     high, low, close = df.high.tolist(), df.low.tolist(), df.close.tolist()
     n = len(df)
@@ -76,17 +114,17 @@ def detect(df, tol, buf, min_gap):
             # 1) Breakdown: first close back inside the box
             if not (close[b - 1] >= floor and close[b] < floor):
                 continue
-            # 2) Support: 1-5 wicks held the level shortly before the breakdown
+            # 2) Support: 1 to max_support wicks held the level shortly before the breakdown
             support = [i for i in range(max(0, b - 12), b)
                        if abs(low[i] - level) <= level * tol and close[i] >= floor]
-            if not 1 <= len(support) <= 5:
+            if not 1 <= len(support) <= max_support:
                 continue
 
             rejections, pulled_back = [], False
             for i in range(b + 1, n):
-                # 4) Breakout: close above, after 2+ rejections and a pullback
+                # 4) Breakout: close above, after enough rejections and a pullback
                 if close[i] > ceiling:
-                    if len(rejections) >= 2 and pulled_back:
+                    if len(rejections) >= min_rej and pulled_back:
                         touches = support + rejections
                         errors = [abs(low[j] - level) for j in support] + \
                                  [abs(high[j] - level) for j in rejections]
@@ -110,7 +148,8 @@ def detect(df, tol, buf, min_gap):
 
 def scan_one(symbol, tf, cfg):
     df = get_candles(symbol, TIMEFRAMES[tf], *cfg["window"])
-    p = detect(df, cfg["tol"], cfg["buf"], cfg["gap"])
+    p = detect(df, cfg["tol"], cfg["buf"], cfg["gap"],
+               cfg["min_rej"], cfg["max_support"])
     if not p:
         return None
     # Age is counted from the latest closed candle
@@ -162,22 +201,28 @@ def main():
 
     with st.sidebar:
         tfs = st.multiselect("Timeframes", list(TIMEFRAMES), default=list(TIMEFRAMES))
-        quotes = st.multiselect("Quote assets (empty = ALL pairs)",
-                                sorted(set(pairs.values())))
-        window = st.slider("Candle window (0 = latest closed)", 0, 180, (0, 180))
-        max_age = st.slider("Breakout at most N candles ago", 0, 180, 180)
-        tol = st.slider("Level tolerance %", 0.5, 5.0, 3.0, 0.5) / 100
-        buf = st.slider("Close beyond level needed %", 0.0, 2.0, 0.5, 0.1) / 100
-        gap = st.slider("Min candles between rejections", 3, 20, 6)
+        window = st.slider("Candle window (0 = latest closed)", 0, 180, WINDOW)
+        max_age = st.slider("Breakout at most N candles ago", 0, 180, MAX_AGE,
+                            help="Lower = fresher signals only")
+        tol = st.slider("Level tolerance %", 0.5, 5.0, TOLERANCE_PCT, 0.5,
+                        help="Higher = looser touches, deeper pullbacks needed") / 100
+        buf = st.slider("Close beyond level needed %", 0.0, 2.0, CLOSE_BUFFER_PCT, 0.1,
+                        help="Higher = stronger, usually later breakouts") / 100
+        gap = st.slider("Min candles between rejections", 3, 20, MIN_GAP,
+                        help="Higher = fewer matches")
+        min_rej = st.slider("Min rejections", 1, 4, MIN_REJECTIONS,
+                            help="Higher = stricter, fewer matches")
+        max_support = st.slider("Max support wicks", 1, 8, MAX_SUPPORT,
+                                help="Higher = longer support areas allowed")
         run = st.button("Scan", type="primary")
 
     if run:
-        symbols = [s for s, q in pairs.items() if not quotes or q in quotes]
-        cfg = dict(window=window, max_age=max_age, tol=tol, buf=buf, gap=gap)
+        cfg = dict(window=window, max_age=max_age, tol=tol, buf=buf, gap=gap,
+                   min_rej=min_rej, max_support=max_support)
         results, failed = [], 0
         bar = st.progress(0.0, text="Scanning...")
         with ThreadPoolExecutor(max_workers=8) as pool:
-            jobs = [pool.submit(scan_one, s, tf, cfg) for s in symbols for tf in tfs]
+            jobs = [pool.submit(scan_one, s, tf, cfg) for s in pairs for tf in tfs]
             for done, job in enumerate(as_completed(jobs), 1):
                 try:
                     res = job.result()

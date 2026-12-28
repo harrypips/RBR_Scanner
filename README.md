@@ -1,10 +1,10 @@
 # Binance S/R Breakout Scanner
 
-Scans Binance spot pairs on H4, D1 and D3 for this pattern, all at one price level (default ±3%):
+Scans Binance spot USDT pairs on H4, D1 and D3 for this pattern, all at one price level (default ±3%):
 
 1. **Support:** 1-5 candle wicks hold the level.
 2. **Breakdown:** a candle closes below it (price enters the box).
-3. **Resistance:** wicks reach the level but fail to close above, at least twice,
+3. **Resistance:** wicks reach the level but fail to close above, at least twice by default,
    separated by a minimum gap (default 6 candles) and a pullback.
 4. **Breakout:** after another pullback, a candle closes above the level.
 
@@ -21,7 +21,8 @@ Scans Binance spot pairs on H4, D1 and D3 for this pattern, all at one price lev
 ## Notes
 
 - Uses Binance's public market-data endpoint, so no API key is needed.
-- Only closed candles are used. Spot pairs only.
-- Scanning all pairs takes a few minutes. Select USDT for a faster scan.
+- Only closed candles are used. Spot USDT pairs only.
+- Scanning every USDT pair on three timeframes can take a minute or more.
+- Settings and their effects are explained at the top of `app.py`.
 - Some pairs have too little D3 history to match.
 - Educational tool, not financial advice.
