@@ -2,14 +2,11 @@
 
 Scans Binance spot USDT pairs on H4, D1 and D3 for this pattern, all at one price level (default ±3%):
 
-0. **Initial wave:** price starts at least 10% below the level and breaks up through it.
-1. **Support:** 1-5 candle wicks hold the level.
-2. **Breakdown:** a candle closes below it (price enters the box).
-3. **Resistance:** wicks reach the level but fail to close above, at least twice by default,
-   separated by a minimum gap (default 6 candles) and a pullback.
-4. **Breakout:** after another pullback, a candle closes above the level.
+- **Box 1 (rally):** starts at least 10% below the level and closes up through it.
+- **Box 2 (above):** closes hold above the level, wicks test it (±3%), then a candle closes below.
+- **Box 3 (below):** at least 2 rejections from below, no wick under the Box 1 low, then a close above.
 
-Extra rules: at least 2 candles (default) between the first support wick and the breakdown, and no wick in the box below the initial wave's low.
+At least 2 candles separate the first support wick and the breakdown.
 
 ## Run locally
 

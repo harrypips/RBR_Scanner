@@ -37,9 +37,16 @@ MIN_GAP = 6
 #   2 = your chart. 1 -> many more, weaker matches. 3+ -> rare matches.
 MIN_REJECTIONS = 2
 
-# MAX SUPPORT WICKS: most support touches allowed just before the breakdown.
-#   Higher -> accepts longer support areas. Lower -> only brief ones.
-MAX_SUPPORT = 5
+# BOX LENGTHS (in candles)
+#   BOX1_MIN: rally from the wave low to the first close above the level.
+#   BOX2_MIN / BOX2_MAX: time spent above the level before the breakdown.
+#   BOX3_MIN: time spent below the level before the final breakout.
+#   Raising a minimum -> bigger, cleaner structures; fewer matches.
+#   Raising BOX2_MAX  -> allows a longer stay above; more matches.
+BOX1_MIN = 10
+BOX2_MIN = 5
+BOX2_MAX = 60
+BOX3_MIN = 15
 
 # CANDLE WINDOW: (newest, oldest) candles ago to search; 0 = latest closed.
 #   Wider -> can find longer patterns. Narrower -> only compact, recent ones.
@@ -110,15 +117,14 @@ def get_candles(symbol, interval, newest, oldest):
     return df.astype({c: float for c in ["open", "high", "low", "close"]})
 
 
-def detect(df, tol, buf, min_gap, min_rej, max_support, depth, wave_lookback, support_gap):
-    """Return the best pattern in df, or None."""
+def detect(df, c):
+    """Return the best 3-box pattern in df, or None. c = settings dict."""
     high, low, close = df.high.tolist(), df.low.tolist(), df.close.tolist()
-    n = len(df)
-    if n < 20:
+    n, tol, buf = len(df), c["tol"], c["buf"]
+    if n < 30:
         return None
 
-    # Candidate levels: swing highs and swing lows
-    levels = set()
+    levels = set()  # candidate levels: swing highs and swing lows
     for i in range(2, n - 2):
         if high[i] == max(high[i - 2:i + 3]):
             levels.add(high[i])
@@ -127,55 +133,52 @@ def detect(df, tol, buf, min_gap, min_rej, max_support, depth, wave_lookback, su
 
     best, best_key = None, None
     for level in levels:
-        floor = level * (1 - buf)
-        ceiling = level * (1 + buf)
-        for b in range(1, n):
-            # 1) Breakdown: first close back inside the box
+        floor, ceiling = level * (1 - buf), level * (1 + buf)
+        for b in range(1, n):  # b = breakdown (end of box 2)
             if not (close[b - 1] >= floor and close[b] < floor):
                 continue
-            # 0) Initial wave: starts below the box and breaks up through it
-            u = b - 1  # first candle of the run that stayed above the level
+
+            # BOX 2: closes held above the level
+            u = b - 1
             while u > 0 and close[u - 1] >= floor:
                 u -= 1
-            if u == 0 or max(close[u:b]) <= ceiling:
+            if u == 0 or not c["box2_min"] <= b - u <= c["box2_max"]:
                 continue
-            start = u - 1  # walk back through the candles below the level
-            while start > 0 and u - start < wave_lookback and close[start - 1] <= ceiling:
-                start -= 1
-            origin = min(range(start, u), key=low.__getitem__)
-            if low[origin] > level * (1 - depth):
+            if max(close[u:b]) <= ceiling:
                 continue
-            # 2) Support: 1 to max_support wicks held the level shortly before the breakdown
-            support = [i for i in range(max(u + 1, b - max(12, support_gap + 8)), b)
-                       if abs(low[i] - level) <= level * tol and close[i] >= floor]
-            if not 1 <= len(support) <= max_support:
-                continue
-            if b - support[0] - 1 < support_gap:  # candles in between
-                continue
-            if low[b] < low[origin]:  # box floor
+            support = [i for i in range(u + 1, b) if abs(low[i] - level) <= level * tol]
+            if not support or b - support[0] - 1 < c["support_gap"]:
                 continue
 
+            # BOX 1: rally starting deep below the level
+            start = u - 1
+            while start > 0 and u - start < c["wave_lookback"] and close[start - 1] <= ceiling:
+                start -= 1
+            origin = min(range(start, u), key=low.__getitem__)
+            if low[origin] > level * (1 - c["depth"]) or u - origin < c["box1_min"]:
+                continue
+            if low[b] < low[origin]:
+                continue
+
+            # BOX 3: rejections below the level, then breakout
             rejections, pulled_back = [], False
             for i in range(b + 1, n):
-                if low[i] < low[origin]:  # fell below the wave start: invalid
+                if low[i] < low[origin]:  # fell below the wave start
                     break
-                # 4) Breakout: close above, after enough rejections and a pullback
                 if close[i] > ceiling:
-                    if len(rejections) >= min_rej and pulled_back:
-                        touches = support + rejections
+                    if (len(rejections) >= c["min_rej"] and pulled_back
+                            and i - b >= c["box3_min"]):
                         errors = [abs(low[j] - level) for j in support] + \
                                  [abs(high[j] - level) for j in rejections]
-                        key = (i, len(rejections), len(support),
-                               -sum(errors) / len(touches) / level)
+                        key = (i, len(rejections), -sum(errors) / len(errors) / level)
                         if best_key is None or key > best_key:
                             best_key = key
-                            best = {"level": level, "origin": origin, "support": support,
-                                    "breakdown": b, "rejections": rejections[:],
-                                    "breakout": i}
-                    break  # any close above ends this setup
-                # 3) Resistance: wick reaches the level but close fails
+                            best = {"level": level, "origin": origin, "cross": u,
+                                    "support": support, "breakdown": b,
+                                    "rejections": rejections[:], "breakout": i}
+                    break
                 if i - b >= 3 and abs(high[i] - level) <= level * tol:
-                    if pulled_back and (not rejections or i - rejections[-1] >= min_gap):
+                    if pulled_back and (not rejections or i - rejections[-1] >= c["gap"]):
                         rejections.append(i)
                         pulled_back = False
                 if close[i] < level * (1 - tol):
@@ -185,9 +188,7 @@ def detect(df, tol, buf, min_gap, min_rej, max_support, depth, wave_lookback, su
 
 def scan_one(symbol, tf, cfg):
     df = get_candles(symbol, TIMEFRAMES[tf], *cfg["window"])
-    p = detect(df, cfg["tol"], cfg["buf"], cfg["gap"],
-               cfg["min_rej"], cfg["max_support"],
-               cfg["depth"], cfg["wave_lookback"], cfg["support_gap"])
+    p = detect(df, cfg)
     if not p:
         return None
     # Age is counted from the latest closed candle
@@ -198,6 +199,9 @@ def scan_one(symbol, tf, cfg):
             "Breakout (candles ago)": age,
             "Breakout time (UTC)": df.time[p["breakout"]],
             "Wave start (UTC)": df.time[p["origin"]],
+            "Box1 candles": p["cross"] - p["origin"],
+            "Box2 candles": p["breakdown"] - p["cross"],
+            "Box3 candles": p["breakout"] - p["breakdown"],
             "Support touches": len(p["support"]),
             "Rejections": len(p["rejections"]),
             "Last close": df.close.iloc[-1],
@@ -210,11 +214,16 @@ def plot(row):
     level = p["level"]
     fig = go.Figure(go.Candlestick(x=df.time, open=df.open, high=df.high,
                                    low=df.low, close=df.close, name=row["Pair"]))
-    start, end = p["support"][0], p["breakout"]
-    origin = p["origin"]
-    fig.add_shape(type="rect", x0=df.time[start], x1=df.time[end],
-                  y0=df.low[start:end + 1].min(), y1=level,
-                  fillcolor="rgba(80,120,255,0.15)", line=dict(color="orange"))
+    origin, u, b, end = p["origin"], p["cross"], p["breakdown"], p["breakout"]
+    for name, a, z, y0, y1 in [
+        ("Box 1", origin, u, df.low[origin], level),
+        ("Box 2", u, b, level, df.high[u:b].max()),
+        ("Box 3", b, end, df.low[b:end + 1].min(), level),
+    ]:
+        fig.add_shape(type="rect", x0=df.time[a], x1=df.time[z], y0=y0, y1=y1,
+                      fillcolor="rgba(60,180,100,0.12)", line=dict(color="gray"))
+        fig.add_annotation(x=df.time[a], y=y1, text=name, showarrow=False,
+                           xanchor="left", yanchor="bottom")
     fig.add_hline(y=level, line_color="orange")
     for name, idx, col, symbol, color in [
         ("Wave start", [origin], "low", "circle", "purple"),
@@ -253,8 +262,10 @@ def main():
                         help="Higher = fewer matches")
         min_rej = st.slider("Min rejections", 1, 4, MIN_REJECTIONS,
                             help="Higher = stricter, fewer matches")
-        max_support = st.slider("Max support wicks", 1, 8, MAX_SUPPORT,
-                                help="Higher = longer support areas allowed")
+        box1_min = st.slider("Box 1 min candles", 3, 60, BOX1_MIN)
+        box2_min, box2_max = st.slider("Box 2 length (min, max)", 2, 100,
+                                       (BOX2_MIN, BOX2_MAX))
+        box3_min = st.slider("Box 3 min candles", 5, 120, BOX3_MIN)
         depth = st.slider("Initial wave depth below level %", 2.0, 50.0, WAVE_DEPTH_PCT, 1.0,
                           help="Higher = only deep starting waves") / 100
         wave_lookback = st.slider("Initial wave lookback (candles)", 5, 120, WAVE_LOOKBACK,
@@ -265,7 +276,8 @@ def main():
 
     if run:
         cfg = dict(window=window, max_age=max_age, tol=tol, buf=buf, gap=gap,
-                   min_rej=min_rej, max_support=max_support,
+                   min_rej=min_rej, box1_min=box1_min, box2_min=box2_min,
+                   box2_max=box2_max, box3_min=box3_min,
                    depth=depth, wave_lookback=wave_lookback,
                    support_gap=support_gap)
         results, failed = [], 0
