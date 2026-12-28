@@ -9,6 +9,8 @@ Scans Binance spot USDT pairs on H4, D1 and D3 for this pattern, all at one pric
    separated by a minimum gap (default 6 candles) and a pullback.
 4. **Breakout:** after another pullback, a candle closes above the level.
 
+Extra rules: at least 2 candles (default) between the first support wick and the breakdown, and no wick in the box below the initial wave's low.
+
 ## Run locally
 
     pip install -r requirements.txt

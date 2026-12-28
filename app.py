@@ -59,6 +59,15 @@ WAVE_DEPTH_PCT = 10.0
 #   Higher -> accepts slow, long rallies. Lower -> only fast rallies.
 WAVE_LOOKBACK = 60
 
+# SUPPORT-TO-BREAKDOWN GAP: minimum candles BETWEEN the first support
+# rejection candle and the candle that closes down into the box.
+#   Higher -> price must hold above support longer; fewer matches.
+#   Lower  -> accepts a quick breakdown; more matches.
+SUPPORT_GAP = 2
+
+# BOX FLOOR (always on): from the breakdown to the breakout, no wick may go
+# below the low where the initial wave started.
+
 _lock = threading.Lock()
 _next_slot = 0.0
 
@@ -101,7 +110,7 @@ def get_candles(symbol, interval, newest, oldest):
     return df.astype({c: float for c in ["open", "high", "low", "close"]})
 
 
-def detect(df, tol, buf, min_gap, min_rej, max_support, depth, wave_lookback):
+def detect(df, tol, buf, min_gap, min_rej, max_support, depth, wave_lookback, support_gap):
     """Return the best pattern in df, or None."""
     high, low, close = df.high.tolist(), df.low.tolist(), df.close.tolist()
     n = len(df)
@@ -137,13 +146,19 @@ def detect(df, tol, buf, min_gap, min_rej, max_support, depth, wave_lookback):
             if low[origin] > level * (1 - depth):
                 continue
             # 2) Support: 1 to max_support wicks held the level shortly before the breakdown
-            support = [i for i in range(max(u + 1, b - 12), b)
+            support = [i for i in range(max(u + 1, b - max(12, support_gap + 8)), b)
                        if abs(low[i] - level) <= level * tol and close[i] >= floor]
             if not 1 <= len(support) <= max_support:
+                continue
+            if b - support[0] - 1 < support_gap:  # candles in between
+                continue
+            if low[b] < low[origin]:  # box floor
                 continue
 
             rejections, pulled_back = [], False
             for i in range(b + 1, n):
+                if low[i] < low[origin]:  # fell below the wave start: invalid
+                    break
                 # 4) Breakout: close above, after enough rejections and a pullback
                 if close[i] > ceiling:
                     if len(rejections) >= min_rej and pulled_back:
@@ -172,7 +187,7 @@ def scan_one(symbol, tf, cfg):
     df = get_candles(symbol, TIMEFRAMES[tf], *cfg["window"])
     p = detect(df, cfg["tol"], cfg["buf"], cfg["gap"],
                cfg["min_rej"], cfg["max_support"],
-               cfg["depth"], cfg["wave_lookback"])
+               cfg["depth"], cfg["wave_lookback"], cfg["support_gap"])
     if not p:
         return None
     # Age is counted from the latest closed candle
@@ -244,12 +259,15 @@ def main():
                           help="Higher = only deep starting waves") / 100
         wave_lookback = st.slider("Initial wave lookback (candles)", 5, 120, WAVE_LOOKBACK,
                                   help="Higher = allows slower rallies")
+        support_gap = st.slider("Min candles between support and breakdown", 0, 10,
+                                SUPPORT_GAP, help="Higher = fewer matches")
         run = st.button("Scan", type="primary")
 
     if run:
         cfg = dict(window=window, max_age=max_age, tol=tol, buf=buf, gap=gap,
                    min_rej=min_rej, max_support=max_support,
-                   depth=depth, wave_lookback=wave_lookback)
+                   depth=depth, wave_lookback=wave_lookback,
+                   support_gap=support_gap)
         results, failed = [], 0
         bar = st.progress(0.0, text="Scanning...")
         with ThreadPoolExecutor(max_workers=8) as pool:
