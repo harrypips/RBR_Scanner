@@ -42,6 +42,7 @@ class ConsolidationMatch:
     symbol: str
     exchange: str
     timeframe: str
+    setup_type: str  # "Active Inside Range" or "Post-Breakout >=20% Gain"
     bullish_idx: int
     bullish_time: pd.Timestamp
     bullish_open: float
@@ -51,6 +52,9 @@ class ConsolidationMatch:
     body_pct: float
     move_pct: float
     candles_inside: int
+    breakout_idx: Optional[int]
+    breakout_time: Optional[pd.Timestamp]
+    max_post_breakout_gain_pct: Optional[float]
     end_idx: int
     last_time: pd.Timestamp
 
@@ -133,13 +137,11 @@ def get_deduplicated_pairs() -> List[Tuple[str, str]]:
     seen = set()
     pairs: List[Tuple[str, str]] = []
 
-    # Priority 1: Binance
     for sym in binance_syms:
         if sym not in seen:
             seen.add(sym)
             pairs.append((sym, "Binance"))
 
-    # Priority 2: Bybit-only pairs
     for sym in bybit_syms:
         if sym not in seen:
             seen.add(sym)
@@ -223,10 +225,9 @@ def fetch_bybit_klines(symbol: str, interval: str, days: int = 180) -> pd.DataFr
     start_ms = int(start_dt.timestamp() * 1000)
     end_ms = int(end_dt.timestamp() * 1000)
 
-    # Bybit returns klines in reverse chronological order (newest first)
     all_rows: List[list] = []
     cursor_end = end_ms
-    step_ms = 4 * 60 * 60 * 1000  # 4h
+    step_ms = 4 * 60 * 60 * 1000
 
     while cursor_end > start_ms:
         params = {
@@ -281,15 +282,22 @@ def detect_inside_range_consolidation(
     min_move_pct: float = 7.0,
     max_move_pct: float = 40.0,
     min_inside_candles: int = 8,
+    min_post_breakout_gain_pct: float = 20.0,
 ) -> List[ConsolidationMatch]:
     """
     Rules:
     1. Strong bullish candle (close > open).
-    2. Body >= 60% of (high - low).
-    3. Bullish candle % change between 7% and 40%.
-    4. At least 8 subsequent candles close within [low, high] of the bullish candle.
-    5. If any candle closes strictly above high or below low of the bullish candle
-       (discarding that pair if violated), return no match for that pair.
+    2. Body >= min_body_pct of (high - low).
+    3. Bullish candle % change between min_move_pct and max_move_pct.
+    4. Active Inside-Range setups:
+       - At least min_inside_candles subsequent candles stay inside [low, high]
+         (no close > high or < low).
+    5. Post-Breakout >=20% Gain setups:
+       - First `inside_count >= min_inside_candles` candles after the bullish candle
+         close inside [low, high] (no close > high or < low during consolidation).
+       - Then a subsequent candle closes strictly above `high` (breakout).
+       - After closing above `high`, price achieves at least `min_post_breakout_gain_pct`
+         gain measured from the bullish candle's close: ((max_high_after - close) / close) * 100.
     """
     n = len(df)
     if n < min_inside_candles + 2:
@@ -301,7 +309,7 @@ def detect_inside_range_consolidation(
         row = df.iloc[i]
         o, h, l, c = row["open"], row["high"], row["low"], row["close"]
 
-        if c <= o or h <= l or o <= 0:
+        if c <= o or h <= l or o <= 0 or c <= 0:
             continue
 
         total_range = h - l
@@ -318,20 +326,29 @@ def detect_inside_range_consolidation(
         if len(after) < min_inside_candles:
             continue
 
-        closes = after["close"]
-        # Strict check: if ANY subsequent candle closes above high or below low, discard
-        broke_above = (closes > h).any()
-        broke_below = (closes < l).any()
-        if broke_above or broke_below:
-            continue
+        # Walk forward from i+1 to count contiguous inside-range candles before any breakout/breakdown
+        inside_count = 0
+        broke_down = False
+        breakout_offset: Optional[int] = None
 
-        inside_count = int(len(after))
-        if inside_count >= min_inside_candles:
+        for offset, (_, r_after) in enumerate(after.iterrows()):
+            ac = r_after["close"]
+            if ac < l:
+                broke_down = True
+                break
+            if ac > h:
+                breakout_offset = offset
+                break
+            inside_count += 1
+
+        # Case A: Active inside-range consolidation (never broke below low, never broke above high)
+        if not broke_down and breakout_offset is None and inside_count >= min_inside_candles:
             matches.append(
                 ConsolidationMatch(
                     symbol=symbol,
                     exchange=exchange,
                     timeframe=timeframe,
+                    setup_type="Active Inside Range",
                     bullish_idx=i,
                     bullish_time=row["open_time"],
                     bullish_open=float(o),
@@ -341,12 +358,47 @@ def detect_inside_range_consolidation(
                     body_pct=float(body_ratio_pct),
                     move_pct=float(move_pct),
                     candles_inside=inside_count,
+                    breakout_idx=None,
+                    breakout_time=None,
+                    max_post_breakout_gain_pct=None,
                     end_idx=n - 1,
                     last_time=df.iloc[-1]["open_time"],
                 )
             )
+            continue
 
-    # Keep the most recent qualifying bullish candle per symbol/timeframe
+        # Case B: Valid >= min_inside_candles consolidation followed by breakout above high
+        # and at least min_post_breakout_gain_pct gain after closing above bullish candle
+        if not broke_down and breakout_offset is not None and inside_count >= min_inside_candles:
+            post_breakout = after.iloc[breakout_offset:]
+            if not post_breakout.empty:
+                max_high_after = float(post_breakout["high"].max())
+                gain_pct = ((max_high_after - c) / c) * 100.0
+                if gain_pct >= min_post_breakout_gain_pct:
+                    brk_idx = i + 1 + breakout_offset
+                    matches.append(
+                        ConsolidationMatch(
+                            symbol=symbol,
+                            exchange=exchange,
+                            timeframe=timeframe,
+                            setup_type="Post-Breakout >=20% Gain",
+                            bullish_idx=i,
+                            bullish_time=row["open_time"],
+                            bullish_open=float(o),
+                            bullish_high=float(h),
+                            bullish_low=float(l),
+                            bullish_close=float(c),
+                            body_pct=float(body_ratio_pct),
+                            move_pct=float(move_pct),
+                            candles_inside=inside_count,
+                            breakout_idx=brk_idx,
+                            breakout_time=df.iloc[brk_idx]["open_time"],
+                            max_post_breakout_gain_pct=float(gain_pct),
+                            end_idx=n - 1,
+                            last_time=df.iloc[-1]["open_time"],
+                        )
+                    )
+
     if matches:
         matches.sort(key=lambda m: m.bullish_time, reverse=True)
         return [matches[0]]
@@ -370,21 +422,27 @@ def plot_match_chart(df: pd.DataFrame, match: ConsolidationMatch) -> go.Figure:
         ]
     )
 
+    x_end = match.breakout_time if match.breakout_time is not None else match.last_time
     fig.add_shape(
         type="rect",
         x0=match.bullish_time,
-        x1=match.last_time,
+        x1=x_end,
         y0=match.bullish_low,
         y1=match.bullish_high,
         fillcolor="rgba(16, 185, 129, 0.14)",
         line=dict(color="rgba(16, 185, 129, 0.85)", width=1.5),
     )
 
+    gain_txt = (
+        f" | Post-Breakout Gain: +{match.max_post_breakout_gain_pct:.1f}%"
+        if match.max_post_breakout_gain_pct is not None
+        else ""
+    )
     fig.update_layout(
         title=(
-            f"{match.symbol} ({match.exchange}) — {match.timeframe} | "
-            f"Move: +{match.move_pct:.2f}% | Body: {match.body_pct:.1f}% | "
-            f"Inside Candles: {match.candles_inside}"
+            f"{match.symbol} ({match.exchange}) — {match.timeframe} [{match.setup_type}] | "
+            f"Bullish Date: {match.bullish_time.strftime('%Y-%m-%d')} | "
+            f"Inside: {match.candles_inside}{gain_txt}"
         ),
         xaxis_rangeslider_visible=False,
         height=520,
@@ -400,24 +458,25 @@ def main() -> None:
     )
     st.title("Binance & Bybit Spot USDT — H4 / H8 Strong Bullish Consolidation Screener")
     st.caption(
-        "Scans all Spot USDT pairs on Binance and Bybit (deduplicated: shared pairs read from Binance only) "
-        "on 4h and 8h timeframes. Requires ≥60% body ratio, 7%–40% bullish move, and ≥8 candles closing "
-        "strictly inside the bullish candle's high-low range with no close outside."
+        "Scans all Spot USDT pairs on Binance and Bybit (shared pairs read from Binance only) on 4h and 8h. "
+        "Includes active inside-range setups (≥8 candles inside) AND post-breakout setups that had ≥8 inside candles "
+        "before breaking above the bullish candle and gaining ≥20%."
     )
 
     with st.sidebar:
         st.header("Scan Settings")
         timeframes = st.multiselect("Timeframes", ["4h", "8h"], default=["4h", "8h"])
-        lookback_days = st.slider("Lookback (Days)", min_value=14, max_value=180, value=60, step=7)
+        lookback_days = st.slider("Lookback (Days)", min_value=14, max_value=180, value=90, step=7)
         max_symbols = st.slider("Max Pairs to Scan (0 = All)", min_value=0, max_value=1000, value=200, step=25)
         workers = st.slider("Concurrent Workers", min_value=2, max_value=16, value=8)
 
         st.divider()
-        st.header("Filter Rules (Fixed Defaults)")
+        st.header("Filter Rules")
         min_body_pct = st.number_input("Min Body % of (High-Low)", value=60.0, min_value=10.0, max_value=100.0, step=5.0)
         min_move_pct = st.number_input("Min Bullish Move %", value=7.0, min_value=1.0, max_value=100.0, step=1.0)
         max_move_pct = st.number_input("Max Bullish Move %", value=40.0, min_value=1.0, max_value=200.0, step=1.0)
         min_inside = st.number_input("Min Candles Closing Inside Range", value=8, min_value=1, max_value=100, step=1)
+        min_gain_pct = st.number_input("Min Post-Breakout Gain %", value=20.0, min_value=1.0, max_value=500.0, step=5.0)
 
         run_scan = st.button("Run Screener", type="primary", use_container_width=True)
 
@@ -456,6 +515,7 @@ def main() -> None:
                 min_move_pct=float(min_move_pct),
                 max_move_pct=float(max_move_pct),
                 min_inside_candles=int(min_inside),
+                min_post_breakout_gain_pct=float(min_gain_pct),
             )
             return sym, exch, tf, df, found
 
@@ -486,34 +546,40 @@ def main() -> None:
         st.info("No matching pairs yet. Click **Run Screener** to scan Binance and Bybit.")
         return
 
-    # Requested table columns exactly:
-    # 1. Sr. No.  2. Pairs  3. Number of candles inside bullish candle
     rows = [
         {
             "Sr. No.": idx + 1,
             "Pairs": f"{m.symbol} ({m.timeframe} | {m.exchange})",
+            "Date Bullish Candle Formed": m.bullish_time.strftime("%Y-%m-%d"),
             "Number of candles inside bullish candle": m.candles_inside,
+            "Status": m.setup_type,
+            "Max Gain After Close (%)": (
+                round(m.max_post_breakout_gain_pct, 2)
+                if m.max_post_breakout_gain_pct is not None
+                else None
+            ),
         }
         for idx, m in enumerate(matches)
     ]
     results_df = pd.DataFrame(rows)
 
-    c1, c2 = st.columns(2)
+    c1, c2, c3 = st.columns(3)
     c1.metric("Qualifying Pairs Found", len(results_df))
-    c2.metric("Unique Symbols", len({m.symbol for m in matches}))
+    c2.metric("Active Inside Range", int((results_df["Status"] == "Active Inside Range").sum()))
+    c3.metric("Post-Breakout ≥20% Gain", int((results_df["Status"] == "Post-Breakout >=20% Gain").sum()))
 
     st.dataframe(results_df, use_container_width=True, hide_index=True)
 
     st.download_button(
         label="Download Screener CSV",
         data=results_df.to_csv(index=False).encode("utf-8"),
-        file_name="binance_bybit_h4_h8_screener.csv",
+        file_name="binance_bybit_h4_h8_screener_v5.csv",
         mime="text/csv",
     )
 
     st.subheader("Pattern Chart Inspector")
     options = [
-        f"{m.symbol} | {m.timeframe} | {m.exchange} | Inside: {m.candles_inside}"
+        f"{m.symbol} | {m.timeframe} | {m.exchange} | {m.bullish_time.strftime('%Y-%m-%d')} | {m.setup_type}"
         for m in matches
     ]
     selected_idx = st.selectbox("Select a pair to inspect", range(len(options)), format_func=lambda i: options[i])
