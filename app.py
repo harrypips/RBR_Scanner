@@ -53,6 +53,7 @@ class PatternMatch:
     c3_close: float
     cons1_len: int
     cons2_len: int
+    closes_above_c1_before_c3: int
     dipped_below_c1: bool
     breakout_pct: float
 
@@ -209,6 +210,11 @@ def detect_three_impulse_boxes(
     """
     Detect all occurrences of the Three Bullish Impulse Boxes pattern without
     requiring manual user inputs for consolidation candle counts.
+
+    Strict Invalidation Rule:
+    - Strictly fewer than 2 candles (i.e. 0 or 1 candle) between C1 and C3
+      may close above C1's close. If 2 or more candles close above C1's close,
+      the pattern is invalidated.
     """
     n = len(df)
     if n < 30:
@@ -233,7 +239,7 @@ def detect_three_impulse_boxes(
             continue
 
         c1_low_body = c1["open"]
-        c1_high_body = c1["close"]
+        c1_high_body = c1["close"]  # Close of first bullish candle
         c1_range_low = c1["low"]
 
         found_for_c1 = False
@@ -263,11 +269,22 @@ def detect_three_impulse_boxes(
             if not allow_dip_below_c1 and dipped_below_c1:
                 continue
 
+            # Early check: candles between C1 and C2 (inclusive of C2 check) closing above C1 close
+            closes_above_c1_in_cons1 = int((cons1_slice["close"] > c1_high_body).sum()) if not cons1_slice.empty else 0
+            if closes_above_c1_in_cons1 >= 2:
+                continue
+
             # Auto-detect Consolidation 2 length (variable candles)
             for gap2 in range(AUTO_CONS_2_MIN, AUTO_CONS_2_MAX + 1):
                 k = j + 1 + gap2
                 if k >= n:
                     break
+
+                # Total candles between C1 and C3 (excluding C1 and C3) closing above C1's close
+                between_slice = df.iloc[i + 1 : k]
+                closes_above_c1 = int((between_slice["close"] > c1_high_body).sum()) if not between_slice.empty else 0
+                if closes_above_c1 >= 2:
+                    break  # Any further k will only have >= 2 closes above C1 close
 
                 med_3 = rolling_median_body.iloc[k]
                 if pd.isna(med_3) or med_3 <= 0:
@@ -277,7 +294,7 @@ def detect_three_impulse_boxes(
                 if not _is_strong_bullish(c3, med_3, c3_body_mult, max_wick_to_body * 1.35):
                     continue
 
-                # Breakout: C3 closes above C1's upper body
+                # Breakout: C3 closes above C1's upper body (close)
                 if c3["close"] > c1_high_body:
                     breakout_pct = ((c3["close"] - c1_high_body) / c1_high_body) * 100.0
                     matches.append(
@@ -296,6 +313,7 @@ def detect_three_impulse_boxes(
                             c3_close=float(c3["close"]),
                             cons1_len=gap1,
                             cons2_len=gap2,
+                            closes_above_c1_before_c3=closes_above_c1,
                             dipped_below_c1=bool(dipped_below_c1),
                             breakout_pct=float(breakout_pct),
                         )
@@ -355,12 +373,12 @@ def plot_pattern_chart(df: pd.DataFrame, match: PatternMatch) -> go.Figure:
         y=match.c1_body_high,
         line_dash="dash",
         line_color="#10b981",
-        annotation_text="C1 Upper Body (Breakout Level)",
+        annotation_text="C1 Close (Breakout Level)",
         annotation_position="top left",
     )
 
     fig.update_layout(
-        title=f"{match.symbol} — {match.timeframe} | Breakout +{match.breakout_pct:.2f}%",
+        title=f"{match.symbol} — {match.timeframe} | Breakout +{match.breakout_pct:.2f}% | Closes Above C1 Before C3: {match.closes_above_c1_before_c3}",
         xaxis_rangeslider_visible=False,
         height=520,
         template="plotly_dark",
@@ -375,8 +393,8 @@ def main() -> None:
     )
     st.title("Binance Spot USDT — Three Bullish Impulse Boxes Screener")
     st.caption(
-        "Scans 1h, 4h, and 8h candles over the past 180 days with auto-detected consolidation lengths "
-        "and C3 breakouts closing above C1's upper body."
+        "Scans 1h, 4h, and 8h candles over the past 180 days with auto-detected consolidation lengths. "
+        "Invalidates any setup where 2 or more candles close above C1's close before C3 breaks out."
     )
 
     with st.sidebar:
@@ -472,12 +490,13 @@ def main() -> None:
             "Symbol": m.symbol,
             "TF": m.timeframe,
             "Breakout Time (UTC)": m.breakout_time.strftime("%Y-%m-%d %H:%M"),
-            "C1 Upper Body": round(m.c1_body_high, 6),
+            "C1 Close": round(m.c1_body_high, 6),
             "C2 Close": round(m.c2_close, 6),
             "C3 Close": round(m.c3_close, 6),
             "Breakout %": round(m.breakout_pct, 2),
             "Cons-1 Candles": m.cons1_len,
             "Cons-2 Candles": m.cons2_len,
+            "Closes > C1 (Before C3)": m.closes_above_c1_before_c3,
             "Dipped Below C1": m.dipped_below_c1,
         }
         for m in matches

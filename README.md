@@ -7,7 +7,8 @@ A Streamlit web application for screening **Binance Spot USDT** pairs on **1h**,
 2. **Consolidation 1:** Auto-detected variable candle window (no manual candle-count input required).
 3. **Candle 2 (C2):** Strong bullish candle that closes inside C1's body and strictly below C1's upper body (with optional toggle allowing dips below C1's range).
 4. **Consolidation 2:** Auto-detected variable candle window.
-5. **Candle 3 (C3):** Strong bullish breakout candle closing above C1's upper body.
+5. **Invalidation Rule:** **If 2 or more candles close above C1's close before C3 breaks out, the pattern is invalid.** Only patterns with 0 or 1 close above C1's close prior to C3 are kept.
+6. **Candle 3 (C3):** Strong bullish breakout candle closing above C1's upper body.
 
 ## Cloud / Endpoint Resilience
 To avoid HTTP `451`/`403` errors on Streamlit Community Cloud, requests automatically fall back across:
