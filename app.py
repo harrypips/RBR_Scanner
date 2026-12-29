@@ -23,8 +23,8 @@ BYBIT_ENDPOINTS = [
     "https://api.bytick.com",
 ]
 
+TIMEFRAME = "8h"
 INTERVAL_MS = {
-    "4h": 4 * 60 * 60 * 1000,
     "8h": 8 * 60 * 60 * 1000,
 }
 
@@ -150,7 +150,7 @@ def get_deduplicated_pairs() -> List[Tuple[str, str]]:
     return pairs
 
 
-def fetch_binance_klines(symbol: str, interval: str, days: int = 180) -> pd.DataFrame:
+def fetch_binance_klines(symbol: str, interval: str = "8h", days: int = 180) -> pd.DataFrame:
     interval_ms = INTERVAL_MS[interval]
     end_dt = datetime.now(timezone.utc)
     start_dt = end_dt - timedelta(days=days)
@@ -215,7 +215,7 @@ def _resample_4h_to_8h(df_4h: pd.DataFrame) -> pd.DataFrame:
     return agg
 
 
-def fetch_bybit_klines(symbol: str, interval: str, days: int = 180) -> pd.DataFrame:
+def fetch_bybit_klines_8h(symbol: str, days: int = 180) -> pd.DataFrame:
     end_dt = datetime.now(timezone.utc)
     start_dt = end_dt - timedelta(days=days)
     start_ms = int(start_dt.timestamp() * 1000)
@@ -258,29 +258,27 @@ def fetch_bybit_klines(symbol: str, interval: str, days: int = 180) -> pd.DataFr
         df[col] = df[col].astype(float)
 
     df = df.drop_duplicates(subset=["open_time"]).sort_values("open_time").reset_index(drop=True)
-    if interval == "8h":
-        return _resample_4h_to_8h(df)
-    return df
+    return _resample_4h_to_8h(df)
 
 
-def fetch_klines(symbol: str, exchange: str, interval: str, days: int = 180) -> pd.DataFrame:
+def fetch_klines_8h(symbol: str, exchange: str, days: int = 180) -> pd.DataFrame:
     if exchange == "Bybit":
-        return fetch_bybit_klines(symbol, interval, days=days)
-    return fetch_binance_klines(symbol, interval, days=days)
+        return fetch_bybit_klines_8h(symbol, days=days)
+    return fetch_binance_klines(symbol, TIMEFRAME, days=days)
 
 
 def detect_active_inside_range(
     df: pd.DataFrame,
     symbol: str,
     exchange: str,
-    timeframe: str,
+    timeframe: str = "8h",
     min_body_pct: float = 60.0,
     min_move_pct: float = 7.0,
     max_move_pct: float = 40.0,
     min_inside_candles: int = 8,
 ) -> List[ConsolidationMatch]:
     """
-    Active setups ONLY:
+    Active setups ONLY (H8):
     1. Strong bullish candle (close > open).
     2. Body >= min_body_pct of (high - low).
     3. Bullish candle % change between min_move_pct and max_move_pct.
@@ -374,7 +372,7 @@ def plot_match_chart(df: pd.DataFrame, match: ConsolidationMatch) -> go.Figure:
 
     fig.update_layout(
         title=(
-            f"{match.symbol} ({match.exchange}) — {match.timeframe} | "
+            f"{match.symbol} ({match.exchange}) — H8 | "
             f"Date: {match.bullish_time.strftime('%Y-%m-%d')} | "
             f"Numbers: {match.candles_inside}"
         ),
@@ -387,19 +385,19 @@ def plot_match_chart(df: pd.DataFrame, match: ConsolidationMatch) -> go.Figure:
 
 def main() -> None:
     st.set_page_config(
-        page_title="Binance & Bybit Spot USDT — Active H4/H8 Screener",
+        page_title="Binance & Bybit Spot USDT — Active H8 Screener",
         layout="wide",
     )
-    st.title("Binance & Bybit Spot USDT — Active H4 / H8 Strong Bullish Consolidation Screener")
+    st.title("Binance & Bybit Spot USDT — Active H8 Strong Bullish Consolidation Screener")
     st.caption(
-        "Scans all Spot USDT pairs on Binance and Bybit (shared pairs read from Binance only) on 4h and 8h. "
+        "Scans all Spot USDT pairs on Binance and Bybit (shared pairs read from Binance only) on the 8h (H8) timeframe only. "
         "Shows active inside-range setups only (≥60% body ratio, 7%–40% bullish move, ≥8 candles closing inside range, "
         "with zero closes above high or below low)."
     )
 
     with st.sidebar:
         st.header("Scan Settings")
-        timeframes = st.multiselect("Timeframes", ["4h", "8h"], default=["4h", "8h"])
+        st.info("Timeframe: **8h (H8) only**")
         lookback_days = st.slider("Lookback (Days)", min_value=14, max_value=180, value=90, step=7)
         max_symbols = st.slider("Max Pairs to Scan (0 = All)", min_value=0, max_value=1000, value=200, step=25)
         workers = st.slider("Concurrent Workers", min_value=2, max_value=16, value=8)
@@ -413,10 +411,6 @@ def main() -> None:
 
         run_scan = st.button("Run Screener", type="primary", use_container_width=True)
 
-    if not timeframes:
-        st.warning("Please select at least one timeframe (4h or 8h).")
-        return
-
     if "scan_results" not in st.session_state:
         st.session_state["scan_results"] = []
         st.session_state["klines_cache"] = {}
@@ -427,55 +421,54 @@ def main() -> None:
             if max_symbols > 0:
                 all_pairs = all_pairs[:max_symbols]
 
-        tasks = [(sym, exch, tf) for sym, exch in all_pairs for tf in timeframes]
-        total_tasks = len(tasks)
-        progress = st.progress(0.0, text=f"Scanning 0/{total_tasks} tasks...")
+        total_tasks = len(all_pairs)
+        progress = st.progress(0.0, text=f"Scanning 0/{total_tasks} H8 pairs...")
 
         all_matches: List[ConsolidationMatch] = []
-        klines_cache: Dict[Tuple[str, str, str], pd.DataFrame] = {}
+        klines_cache: Dict[Tuple[str, str], pd.DataFrame] = {}
         completed = 0
 
-        def _worker(sym: str, exch: str, tf: str):
-            df = fetch_klines(sym, exch, tf, days=lookback_days)
+        def _worker(sym: str, exch: str):
+            df = fetch_klines_8h(sym, exch, days=lookback_days)
             if df.empty:
-                return sym, exch, tf, df, []
+                return sym, exch, df, []
             found = detect_active_inside_range(
                 df=df,
                 symbol=sym,
                 exchange=exch,
-                timeframe=tf,
+                timeframe=TIMEFRAME,
                 min_body_pct=float(min_body_pct),
                 min_move_pct=float(min_move_pct),
                 max_move_pct=float(max_move_pct),
                 min_inside_candles=int(min_inside),
             )
-            return sym, exch, tf, df, found
+            return sym, exch, df, found
 
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = [pool.submit(_worker, sym, exch, tf) for sym, exch, tf in tasks]
+            futures = [pool.submit(_worker, sym, exch) for sym, exch in all_pairs]
             for fut in as_completed(futures):
                 completed += 1
                 try:
-                    sym, exch, tf, df, found = fut.result()
+                    sym, exch, df, found = fut.result()
                     if found:
-                        klines_cache[(sym, exch, tf)] = df
+                        klines_cache[(sym, exch)] = df
                         all_matches.extend(found)
                 except Exception:
                     pass
                 progress.progress(
                     completed / max(total_tasks, 1),
-                    text=f"Scanning {completed}/{total_tasks} | Matches: {len(all_matches)}",
+                    text=f"Scanning {completed}/{total_tasks} H8 pairs | Matches: {len(all_matches)}",
                 )
 
-        all_matches.sort(key=lambda m: (m.timeframe, -m.candles_inside, m.symbol))
+        all_matches.sort(key=lambda m: (-m.candles_inside, m.symbol))
         st.session_state["scan_results"] = all_matches
         st.session_state["klines_cache"] = klines_cache
 
     matches: List[ConsolidationMatch] = st.session_state["scan_results"]
-    klines_cache: Dict[Tuple[str, str, str], pd.DataFrame] = st.session_state["klines_cache"]
+    klines_cache: Dict[Tuple[str, str], pd.DataFrame] = st.session_state["klines_cache"]
 
     if not matches:
-        st.info("No active setups found yet. Click **Run Screener** to scan Binance and Bybit.")
+        st.info("No active H8 setups found yet. Click **Run Screener** to scan Binance and Bybit.")
         return
 
     # Requested table columns exactly:
@@ -483,7 +476,7 @@ def main() -> None:
     rows = [
         {
             "Sr.no.": idx + 1,
-            "Pair": f"{m.symbol} ({m.timeframe} | {m.exchange})",
+            "Pair": f"{m.symbol} (8h | {m.exchange})",
             "Numbers": m.candles_inside,
             "Date": m.bullish_time.strftime("%Y-%m-%d"),
         }
@@ -500,18 +493,18 @@ def main() -> None:
     st.download_button(
         label="Download Screener CSV",
         data=results_df.to_csv(index=False).encode("utf-8"),
-        file_name="binance_bybit_h4_h8_active_setups_v6.csv",
+        file_name="binance_bybit_h8_active_setups_v7.csv",
         mime="text/csv",
     )
 
     st.subheader("Pattern Chart Inspector")
     options = [
-        f"{m.symbol} | {m.timeframe} | {m.exchange} | {m.bullish_time.strftime('%Y-%m-%d')} | Numbers: {m.candles_inside}"
+        f"{m.symbol} | 8h | {m.exchange} | {m.bullish_time.strftime('%Y-%m-%d')} | Numbers: {m.candles_inside}"
         for m in matches
     ]
     selected_idx = st.selectbox("Select a pair to inspect", range(len(options)), format_func=lambda i: options[i])
     selected = matches[selected_idx]
-    df_sel = klines_cache.get((selected.symbol, selected.exchange, selected.timeframe))
+    df_sel = klines_cache.get((selected.symbol, selected.exchange))
     if df_sel is not None and not df_sel.empty:
         st.plotly_chart(plot_match_chart(df_sel, selected), use_container_width=True)
 
