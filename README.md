@@ -1,23 +1,24 @@
-# Binance Spot USDT — Three Bullish Impulse Boxes Screener
+# Binance & Bybit Spot USDT — H4 / H8 Strong Bullish Consolidation Screener
 
-A Streamlit web application for screening **Binance Spot USDT** pairs on **1h**, **4h**, and **8h** timeframes over the past **180 days** for a multi-box bullish re-accumulation breakout pattern.
+A Streamlit web app that scans **all Spot USDT pairs** across **Binance** and **Bybit** on **4h (H4)** and **8h (H8)** timeframes. Pairs listed on both exchanges are read from **Binance only** (no duplicate scanning).
 
-## Pattern Rules
-1. **Candle 1 (C1):** Strong bullish impulse candle with small wicks opening the first box.
-2. **Consolidation 1:** Auto-detected variable candle window (no manual candle-count input required).
-3. **Candle 2 (C2):** Strong bullish candle that closes inside C1's body and strictly below C1's upper body (with optional toggle allowing dips below C1's range).
-4. **Consolidation 2:** Auto-detected variable candle window.
-5. **Invalidation Rule:** **If 2 or more candles close above C1's close before C3 breaks out, the pattern is invalid.** Only patterns with 0 or 1 close above C1's close prior to C3 are kept.
-6. **Candle 3 (C3):** Strong bullish breakout candle closing above C1's upper body.
+## Screening Rules
+1. **Timeframes:** `4h` and `8h` only.
+2. **Strong Bullish Candle:**
+   - Bullish (`close > open`).
+   - Body is at least **60%** of total candle range (`high - low`).
+   - Price change `((close - open) / open) * 100` is between **7% and 40%**.
+3. **Consolidation Inside Range:**
+   - At least **8 candles** after the bullish candle close within its `[low, high]` range.
+   - If **any** subsequent candle closes strictly above `high` or below `low`, the pair is **discarded**.
+4. **Output Table Columns:**
+   1. `Sr. No.`
+   2. `Pairs`
+   3. `Number of candles inside bullish candle`
 
-## Cloud / Endpoint Resilience
-To avoid HTTP `451`/`403` errors on Streamlit Community Cloud, requests automatically fall back across:
-- `https://data-api.binance.vision`
-- `https://api.binance.com`
-- `https://api-gcp.binance.com`
-- `https://api.binance.us`
-
-If `exchangeInfo` fails across all endpoints, the screener falls back to a built-in list of major USDT pairs instead of crashing.
+## Exchange Notes
+- **Binance:** Uses fallback endpoints (`data-api.binance.vision`, `api.binance.com`, `api-gcp.binance.com`, `api.binance.us`) to reduce cloud `451`/`403` errors.
+- **Bybit:** Uses `/v5/market/instruments-info` and `/v5/market/kline` (spot category). Because Bybit spot does not provide a native `8h` interval, `8h` candles for Bybit-only pairs are resampled from `4h` candles.
 
 ## Local Setup & Run
 ```bash
@@ -30,5 +31,5 @@ streamlit run app.py
 ```
 
 ## Notes
-- Scanning all Spot USDT pairs on `1h` for 180 days makes many paginated requests to Binance's public REST API; use **Min 24h Quote Volume** and **Max Pairs to Scan** to stay well within rate limits.
-- This tool is for technical research and screening only, not financial advice.
+- For fastest scans, adjust **Max Pairs to Scan** in the sidebar; set it to `0` to scan all deduplicated Binance + Bybit Spot USDT pairs.
+- For technical research and screening only, not financial advice.
